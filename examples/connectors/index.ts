@@ -1,10 +1,20 @@
-import { Agent, run, hostedMcpTool } from '@openai/agents';
+import {
+  Agent,
+  hostedMcpTool,
+  isOpenAIResponsesRawModelStreamEvent,
+  run,
+} from '@openai/agents';
 
 async function main(verbose: boolean, stream: boolean): Promise<void> {
   // 1. Visit https://developers.google.com/oauthplayground/
   // 2. Input https://www.googleapis.com/auth/calendar.events as the required scope
-  // 3. Grab the acccess token starting with "ya29."
-  const authorization = process.env.GOOGLE_CALENDAR_AUTHORIZATION!;
+  // 3. Grab the access token starting with "ya29."
+  const authorization = process.env.GOOGLE_CALENDAR_AUTHORIZATION;
+  if (!authorization) {
+    throw new Error(
+      'Set GOOGLE_CALENDAR_AUTHORIZATION before running this example.',
+    );
+  }
 
   const agent = new Agent({
     name: 'My Calendar Assistant',
@@ -26,8 +36,7 @@ async function main(verbose: boolean, stream: boolean): Promise<void> {
     const result = await run(agent, input, { stream: true });
     for await (const event of result) {
       if (
-        event.type === 'raw_model_stream_event' &&
-        event.data.type === 'model' &&
+        isOpenAIResponsesRawModelStreamEvent(event) &&
         event.data.event.type !== 'response.mcp_call_arguments.delta' &&
         event.data.event.type !== 'response.output_text.delta'
       ) {

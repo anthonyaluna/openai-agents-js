@@ -1,62 +1,89 @@
 ---
 title: 语音智能体概述
-description: Build realtime voice assistants using RealtimeAgent and RealtimeSession
+description: Build realtime assistants using RealtimeAgent and RealtimeSession
+canonicalHeadingIds:
+  - depth: 2
+    id: 'overview'
+    aliases:
+      - '概述'
+  - depth: 2
+    id: 'start-here'
+    aliases:
+      - '入门'
+      - '入门指引'
+  - depth: 2
+    id: 'what-the-sdk-adds'
+    aliases:
+      - 'sdk-增强功能'
+      - 'sdk-的增强功能'
+  - depth: 2
+    id: 'pick-the-next-page'
+    aliases:
+      - '下一页选择'
+      - '后续页面选择'
+  - depth: 2
+    id: 'why-speech-to-speech'
+    aliases:
+      - '语音到语音的优势'
 ---
 
-import { Aside, Code, LinkCard } from '@astrojs/starlight/components';
-import createAgentExample from '../../../../../../examples/docs/voice-agents/createAgent.ts?raw';
-import multiAgentsExample from '../../../../../../examples/docs/voice-agents/multiAgents.ts?raw';
-import createSessionExample from '../../../../../../examples/docs/voice-agents/createSession.ts?raw';
-import configureSessionExample from '../../../../../../examples/docs/voice-agents/configureSession.ts?raw';
-import handleAudioExample from '../../../../../../examples/docs/voice-agents/handleAudio.ts?raw';
-import defineToolExample from '../../../../../../examples/docs/voice-agents/defineTool.ts?raw';
-import toolApprovalEventExample from '../../../../../../examples/docs/voice-agents/toolApprovalEvent.ts?raw';
-import guardrailsExample from '../../../../../../examples/docs/voice-agents/guardrails.ts?raw';
-import guardrailSettingsExample from '../../../../../../examples/docs/voice-agents/guardrailSettings.ts?raw';
-import audioInterruptedExample from '../../../../../../examples/docs/voice-agents/audioInterrupted.ts?raw';
-import sessionInterruptExample from '../../../../../../examples/docs/voice-agents/sessionInterrupt.ts?raw';
-import sessionHistoryExample from '../../../../../../examples/docs/voice-agents/sessionHistory.ts?raw';
-import historyUpdatedExample from '../../../../../../examples/docs/voice-agents/historyUpdated.ts?raw';
-import updateHistoryExample from '../../../../../../examples/docs/voice-agents/updateHistory.ts?raw';
-import customWebRTCTransportExample from '../../../../../../examples/docs/voice-agents/customWebRTCTransport.ts?raw';
-import websocketSessionExample from '../../../../../../examples/docs/voice-agents/websocketSession.ts?raw';
-import transportEventsExample from '../../../../../../examples/docs/voice-agents/transportEvents.ts?raw';
-import thinClientExample from '../../../../../../examples/docs/voice-agents/thinClient.ts?raw';
+import { Aside, LinkCard } from '@astrojs/starlight/components';
 
 ## 概述
 
-![实时智能体](https://cdn.openai.com/API/docs/images/diagram-speech-to-speech.png)
+![语音智能体](https://cdn.openai.com/API/docs/images/diagram-speech-to-speech.png)
 
-语音智能体使用 OpenAI 的语音到语音模型，提供实时语音聊天。这些模型支持音频、文本与工具调用的流式传输，非常适合用于语音/电话客服、移动应用体验与语音聊天等场景。
+语音智能体让您能够基于 OpenAI 语音到语音模型构建低延迟的语音交互界面。SDK 保留了 Realtime API 的概念模型，同时通过 `RealtimeAgent`、`RealtimeSession` 和传输辅助组件封装原始事件流，让工具、护栏、交接和会话历史更易于使用。
 
-Voice Agents SDK 为 [OpenAI Realtime API](https://platform.openai.com/docs/guides/realtime) 提供 TypeScript 客户端。
+在底层，官方 [Realtime API 与 WebRTC](https://developers.openai.com/api/docs/guides/realtime-webrtc/)、[实时对话](https://developers.openai.com/api/docs/guides/realtime-conversations/)和[语音活动检测](https://developers.openai.com/api/docs/guides/realtime-vad/)指南中的 Realtime 概念依然适用。Agents SDK 在该 API 之上添加了 TypeScript 优先的封装层，让您能够专注于产品逻辑，而不必从头构建传输和事件处理机制。
 
-## 从这里开始
+<Aside type="note">
+  如果您要通过 WebRTC 连接浏览器客户端，请从快速开始入手。 如果您正在
+  WebRTC、WebSocket、SIP、Twilio 或 Cloudflare Workers 之间
+  做选择，请先阅读传输机制指南。
+</Aside>
+
+## 入门指引
 
 <LinkCard
   title="快速开始"
   href="/openai-agents-js/zh/guides/voice-agents/quickstart"
-  description="几分钟内使用 OpenAI Agents SDK 构建您的第一个实时语音助手。"
+  description="使用 OpenAI Agents SDK，在几分钟内构建您的第一个实时语音助手。"
 />
 
-## 关键特性
+<LinkCard
+  title="构建语音智能体"
+  href="/openai-agents-js/zh/guides/voice-agents/build"
+  description="了解 SDK 中的会话生命周期、VAD、中断、多模态输入、工具和历史记录的工作方式。"
+/>
 
-- 通过 WebSocket 或 WebRTC 连接
-- 既可在浏览器端使用，也可用于后端连接
-- 音频与打断处理
-- 通过交接实现多智能体编排
-- 工具定义与调用
-- 自定义护栏以监控模型输出
-- 流式事件回调
-- 复用相同组件于文本与语音智能体
+<LinkCard
+  title="传输机制"
+  href="/openai-agents-js/zh/guides/voice-agents/transport"
+  description="在 WebRTC、WebSocket、SIP 或自定义传输机制之间做出选择，并了解何时需要使用底层原始事件。"
+/>
 
-## 浏览语音指南
+## SDK 的增强功能
 
-- [构建语音智能体](/openai-agents-js/zh/guides/voice-agents/build)：涵盖会话设置、工具、护栏、打断与历史记录管理。
-- [传输机制](/openai-agents-js/zh/guides/voice-agents/transport)：介绍 WebRTC/WebSocket/SIP 的传输选择与自定义传输。
+- 通过临时客户端令牌，提供以浏览器为优先的 WebRTC 配置。
+- 服务端 WebSocket 和 SIP 传输选项。
+- 自动处理中断并更新本地对话历史。
+- 通过实时交接实现多智能体编排。
+- 函数工具、托管 MCP 工具、审批和委派模式。
+- 为实时语音交互提供输出护栏和追踪支持。
 
-## 为什么选择语音到语音
+## 后续页面选择
 
-通过使用语音到语音模型，我们可以在无需先转写为文本并在模型响应后再转换回音频的情况下，直接利用模型对音频进行实时处理的能力。
+| 如果您需要...... | 请阅读 |
+| --- | --- |
+| 使用 WebRTC 和临时令牌安全地连接浏览器客户端 | [快速开始](/openai-agents-js/zh/guides/voice-agents/quickstart) |
+| 了解会话生命周期、VAD、中断、图像输入、工具和历史记录 | [构建语音智能体](/openai-agents-js/zh/guides/voice-agents/build) |
+| 在 WebRTC、WebSocket、SIP 和自定义传输机制之间做出选择 | [传输机制](/openai-agents-js/zh/guides/voice-agents/transport) |
+| 在 Twilio 上运行电话或电信服务体验 | [Twilio 上的语音智能体](/openai-agents-js/zh/extensions/twilio) |
+| 从 Cloudflare Workers 或其他 workerd 运行时连接 | [Cloudflare 上的语音智能体](/openai-agents-js/zh/extensions/cloudflare) |
+
+## 语音到语音的优势
+
+语音到语音模型直接处理用户音频，因此您无需为每轮交互单独构建语音转文本、文本推理和文本转语音的处理链。这能降低延迟，让实时应用中的中断、文本与语音混合输入以及工具调用更加自然。
 
 ![语音到语音模型](https://cdn.openai.com/API/docs/images/diagram-chained-agent.png)

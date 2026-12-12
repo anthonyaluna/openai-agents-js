@@ -1,6 +1,11 @@
 import { Agent, AgentOutputType } from '../agent';
-import { MaxTurnsExceededError } from '../errors';
-import { RunItem } from '../items';
+import { MaxTurnsExceededError, UserError } from '../errors';
+import {
+  RunHandoffCallItem,
+  RunHandoffOutputItem,
+  RunInputItem,
+  RunItem,
+} from '../items';
 import logger from '../logger';
 import { RunState } from '../runState';
 import type { AgentInputItem } from '../types';
@@ -11,23 +16,120 @@ import type {
 import { ServerConversationTracker } from './conversation';
 import {
   buildInputGuardrailDefinitions,
+  type GuardrailTracker,
   runInputGuardrails,
   splitInputGuardrails,
 } from './guardrails';
-import { getTurnInput } from './items';
-import { prepareAgentArtifacts } from './modelPreparation';
-import type { AgentArtifacts } from './types';
+import { prepareModelInputItems } from './items';
+import { agentItemRangeMatches } from './sessionItems';
+import { retainedUsersForTurn } from './sessionPersistence';
+import { ensureAgentSpan } from './tracing';
+import type { Span, Trace } from '../tracing';
+import { getToolCallOutputItem } from './toolExecution';
+import type { ProcessedResponse } from './types';
 
 type GuardrailHandlers = {
-  onParallelStart?: () => void;
+  onParallelPromise?: (promise: Promise<InputGuardrailResult[]>) => void;
   onParallelError?: (error: unknown) => void;
+  onParallelTripwire?: () => void;
 };
 
-type PreparedTurn<TContext> = {
-  artifacts: AgentArtifacts<TContext>;
+type PreparedTurn = {
   turnInput: AgentInputItem[];
-  parallelGuardrailPromise?: Promise<InputGuardrailResult[]>;
+  replayedRetainedUsers: boolean;
+  pendingInputItems: RunInputItem[];
+  pendingInputSourceItems: AgentInputItem[];
 };
+
+// Keep run-local input normalizations stable so identity-preserving filters can reuse them
+// across turns without changing the serialized RunState boundary.
+type PreparedInputIdentityCache = {
+  guardrailPrefix?: AgentInputItem[];
+  normalizedStringInput?: {
+    source: string;
+    items: AgentInputItem[];
+  };
+  pendingInputItems: WeakMap<object, RunInputItem[]>;
+};
+
+// Only the exact array handed to a live guardrail can carry replay into a
+// fresh run. Ordinary history, including copies, still trims at compaction.
+const activeGuardrailPrefixes = new WeakMap<
+  AgentInputItem[],
+  AgentInputItem[]
+>();
+
+export function bindGuardrailReplay(
+  state: RunState<any, any>,
+  input: AgentInputItem[],
+) {
+  const prefix = activeGuardrailPrefixes.get(input);
+  if (prefix) getPreparedInputIdentityCache(state).guardrailPrefix = prefix;
+}
+
+const preparedInputIdentityByRunState = new WeakMap<
+  RunState<any, any>,
+  PreparedInputIdentityCache
+>();
+
+function getPreparedInputIdentityCache<
+  TContext,
+  TAgent extends Agent<TContext, AgentOutputType>,
+>(state: RunState<TContext, TAgent>): PreparedInputIdentityCache {
+  const cached = preparedInputIdentityByRunState.get(state);
+  if (cached) {
+    return cached;
+  }
+  const created = { pendingInputItems: new WeakMap<object, RunInputItem[]>() };
+  preparedInputIdentityByRunState.set(state, created);
+  return created;
+}
+
+function getPreparedOriginalInput<
+  TContext,
+  TAgent extends Agent<TContext, AgentOutputType>,
+>(
+  state: RunState<TContext, TAgent>,
+  input: string | AgentInputItem[],
+): AgentInputItem[] {
+  if (typeof input !== 'string') {
+    return input;
+  }
+  const cache = getPreparedInputIdentityCache(state);
+  if (cache.normalizedStringInput?.source === input) {
+    return cache.normalizedStringInput.items;
+  }
+  const normalized = prepareModelInputItems(input, []);
+  cache.normalizedStringInput = { source: input, items: normalized };
+  return normalized;
+}
+
+function getPreparedPendingInputItem<
+  TContext,
+  TAgent extends Agent<TContext, AgentOutputType>,
+>(
+  state: RunState<TContext, TAgent>,
+  item: AgentInputItem,
+  occurrenceIndex: number,
+): RunInputItem {
+  if (!item || typeof item !== 'object') {
+    return new RunInputItem(structuredClone(item), state._currentAgent);
+  }
+  const cache = getPreparedInputIdentityCache(state);
+  const cached = cache.pendingInputItems.get(item as object)?.[occurrenceIndex];
+  if (cached) {
+    cached.agent = state._currentAgent;
+    return cached;
+  }
+  const prepared = new RunInputItem(structuredClone(item), state._currentAgent);
+  const preparedOccurrences = cache.pendingInputItems.get(item as object) ?? [];
+  preparedOccurrences[occurrenceIndex] = prepared;
+  cache.pendingInputItems.set(item as object, preparedOccurrences);
+  if (prepared.rawItem && typeof prepared.rawItem === 'object') {
+    cache.pendingInputItems.set(prepared.rawItem as object, [prepared]);
+  }
+  return prepared;
+}
 
 type PrepareTurnOptions<
   TContext,
@@ -47,14 +149,14 @@ type PrepareTurnOptions<
     agent: TAgent,
     turnInput: AgentInputItem[],
   ) => void;
+  onAgentSpanReady?: (turn: number, agentName: string) => void;
+  agentSpanParent?: Span<any> | Trace;
 };
 
 export async function prepareTurn<
   TContext,
   TAgent extends Agent<TContext, AgentOutputType>,
->(
-  options: PrepareTurnOptions<TContext, TAgent>,
-): Promise<PreparedTurn<TContext>> {
+>(options: PrepareTurnOptions<TContext, TAgent>): Promise<PreparedTurn> {
   const {
     state,
     input,
@@ -66,8 +168,9 @@ export async function prepareTurn<
     inputGuardrailDefs,
     guardrailHandlers,
     emitAgentStart,
+    onAgentSpanReady,
+    agentSpanParent,
   } = options;
-  const artifacts = await prepareAgentArtifacts(state);
 
   const { isResumingFromInterruption } = beginTurn(state, {
     isResumedState,
@@ -75,7 +178,7 @@ export async function prepareTurn<
     continuingInterruptedTurn,
   });
 
-  if (state._currentTurn > state._maxTurns) {
+  if (state._maxTurns !== null && state._currentTurn > state._maxTurns) {
     state._currentAgentSpan?.setError({
       message: 'Max turns exceeded',
       data: { max_turns: state._maxTurns },
@@ -90,17 +193,80 @@ export async function prepareTurn<
   logger.debug(
     `Running agent ${state._currentAgent.name} (turn ${state._currentTurn})`,
   );
+  state.setCurrentAgentSpan(
+    ensureAgentSpan({
+      agent: state._currentAgent,
+      handoffs: [],
+      tools: [],
+      currentSpan: state._currentAgentSpan,
+      parent: agentSpanParent,
+    }),
+  );
+  onAgentSpanReady?.(state._currentTurn, state._currentAgent.name);
 
-  const { parallelGuardrailPromise } = await runInputGuardrailsForTurn(
+  const pendingInputSourceItems = [...state._pendingInput];
+  const retainedUsers = retainedUsersForTurn(state, isResumedState);
+  const cache = preparedInputIdentityByRunState.get(state);
+  if (
+    cache &&
+    (isResumedState || (state._noActiveAgentRun && state._currentTurn > 1))
+  ) {
+    cache.guardrailPrefix = undefined;
+  }
+  await runInputGuardrailsForTurn(
     state,
     inputGuardrailDefs,
     isResumingFromInterruption,
     guardrailHandlers,
+    retainedUsers,
   );
 
-  const turnInput = serverConversationTracker
-    ? serverConversationTracker.prepareInput(input, generatedItems)
-    : getTurnInput(input, generatedItems, state._reasoningItemIdPolicy);
+  const pendingInputOccurrences = new WeakMap<object, number>();
+  const pendingInputItems = pendingInputSourceItems.map((item) => {
+    const occurrenceIndex =
+      item && typeof item === 'object'
+        ? (pendingInputOccurrences.get(item as object) ?? 0)
+        : 0;
+    if (item && typeof item === 'object') {
+      pendingInputOccurrences.set(item as object, occurrenceIndex + 1);
+    }
+    return getPreparedPendingInputItem(state, item, occurrenceIndex);
+  });
+  const generatedItemsForTurn = generatedItems.concat(pendingInputItems);
+  const preparedOriginalInput = getPreparedOriginalInput(state, input);
+
+  const selectedInput = serverConversationTracker
+    ? serverConversationTracker.prepareInput(
+        preparedOriginalInput,
+        generatedItemsForTurn,
+        getManagedConversationSupplementalItems(state),
+        pendingInputItems,
+      )
+    : prepareModelInputItems(
+        preparedOriginalInput,
+        generatedItemsForTurn,
+        state._reasoningItemIdPolicy,
+      );
+
+  const replayedRetainedUsers =
+    !!retainedUsers && selectedInput[0] === preparedOriginalInput[0];
+  let turnInput = replayedRetainedUsers
+    ? [...retainedUsers, ...selectedInput]
+    : selectedInput;
+  // RunState clones caller input. Restore only a matching prefix when
+  // normal preparation still selected its original marker.
+  const prefix = cache?.guardrailPrefix;
+  if (
+    prefix &&
+    !serverConversationTracker &&
+    selectedInput[0] === preparedOriginalInput[prefix.length - 1] &&
+    agentItemRangeMatches(preparedOriginalInput, prefix, 0)
+  ) {
+    turnInput = [
+      ...preparedOriginalInput.slice(0, prefix.length - 1),
+      ...selectedInput,
+    ];
+  }
 
   if (state._noActiveAgentRun) {
     state._currentAgent.emit(
@@ -113,10 +279,120 @@ export async function prepareTurn<
   }
 
   return {
-    artifacts,
     turnInput,
-    parallelGuardrailPromise,
+    replayedRetainedUsers,
+    pendingInputItems,
+    pendingInputSourceItems,
   };
+}
+
+const IGNORED_HANDOFF_OUTPUT_MESSAGE =
+  'Multiple handoffs detected, ignoring this one.';
+
+const managedConversationSupplementalItemsCache = new WeakMap<
+  ProcessedResponse<any>,
+  AgentInputItem[]
+>();
+
+export function getManagedConversationSupplementalItems<
+  TContext,
+  TAgent extends Agent<TContext, AgentOutputType>,
+>(state: RunState<TContext, TAgent>): AgentInputItem[] {
+  const processedResponse = state._lastProcessedResponse;
+  if (!processedResponse?.handoffs.length) {
+    return [];
+  }
+  const { handoffs } = processedResponse;
+
+  const selected = processedResponse.newItems.find(
+    (item) => item instanceof RunHandoffCallItem,
+  );
+  if (selected && handoffs.length === 1) {
+    return [];
+  }
+  const completions = state._completedToolInvocationEvidence.get(
+    selected?.agent ?? state._currentAgent,
+  );
+  const primaryId = handoffs[0].toolCall.callId;
+  const recoveredOutput = (callId: string) => {
+    const pair = completions?.get(callId)?.items;
+    if (
+      pair?.[0] instanceof RunHandoffCallItem &&
+      pair[1].type === 'tool_call_output_item' &&
+      pair[1].rawItem.type === 'function_call_result' &&
+      state._generatedItems.includes(pair[1])
+    ) {
+      return pair[1].rawItem;
+    }
+  };
+  const primaryRecovery = recoveredOutput(primaryId);
+  // A filter may have removed the successful transfer from local history.
+  if (
+    !primaryRecovery &&
+    (handoffs.length === 1 ||
+      !state._generatedItems.some(
+        (item) =>
+          item instanceof RunHandoffOutputItem &&
+          item.rawItem.callId === primaryId,
+      ))
+  ) {
+    return [];
+  }
+  const cached =
+    managedConversationSupplementalItemsCache.get(processedResponse);
+  if (cached) return cached;
+
+  // The selected result travels with normal history. An exact replay has no new call
+  // item, so send a fresh copy of its previously committed result for this response.
+  const acknowledged = new Set<string>();
+  if (selected || !primaryRecovery) acknowledged.add(primaryId);
+  const items: AgentInputItem[] = [];
+  for (const { toolCall } of handoffs) {
+    if (acknowledged.has(toolCall.callId)) continue;
+    acknowledged.add(toolCall.callId);
+    const previous = recoveredOutput(toolCall.callId);
+    items.push(
+      previous
+        ? { ...previous }
+        : getToolCallOutputItem(toolCall, IGNORED_HANDOFF_OUTPUT_MESSAGE),
+    );
+  }
+  managedConversationSupplementalItemsCache.set(processedResponse, items);
+  return items;
+}
+
+// Only the final request input reflects both handoff and per-call filters.
+export async function checkHandoffInput(
+  state: RunState<any, any>,
+  input: AgentInputItem[],
+  tracker: GuardrailTracker,
+  serverConversationTracker?: ServerConversationTracker,
+  signal?: AbortSignal,
+): Promise<void> {
+  // Staged input has a separate admission check that can still be running.
+  await tracker.awaitCompletion();
+  // The calling loop owns cancellation and rollback of an unstarted turn.
+  if (signal?.aborted) return;
+  if (serverConversationTracker) {
+    throw new UserError(
+      'Cannot check handoff input with server-managed history. Use local history or a Session without conversationId or previousResponseId.',
+      state,
+    );
+  }
+  state._checkingHandoffInput = true;
+  try {
+    // A mutating check must not change a sibling's view of the request.
+    const checks = buildInputGuardrailDefinitions(
+      state,
+      [],
+    ).map<InputGuardrailDefinition>((check) => ({
+      ...check,
+      run: (args) => check.run({ ...args, input: structuredClone(input) }),
+    }));
+    await runInputGuardrails(state, checks, { input });
+  } finally {
+    state._checkingHandoffInput = false;
+  }
 }
 
 async function runInputGuardrailsForTurn<
@@ -127,27 +403,66 @@ async function runInputGuardrailsForTurn<
   runnerGuardrails: InputGuardrailDefinition[],
   isResumingFromInterruption: boolean,
   handlers: GuardrailHandlers = {},
-): Promise<{ parallelGuardrailPromise?: Promise<InputGuardrailResult[]> }> {
-  if (state._currentTurn !== 1 || isResumingFromInterruption) {
-    return {};
+  retainedUsers?: AgentInputItem[],
+): Promise<void> {
+  const guardrailInput =
+    state._pendingInput.length > 0 ? state.pendingInput : undefined;
+  if (
+    guardrailInput === undefined &&
+    (state._currentTurn !== 1 || isResumingFromInterruption)
+  ) {
+    return;
   }
 
   const guardrailDefs = buildInputGuardrailDefinitions(state, runnerGuardrails);
   const guardrails = splitInputGuardrails(guardrailDefs);
+  if (guardrailInput === undefined) {
+    state._initialInputGuardrailsCompleted = false;
+  }
+  const completeInitialInputGuardrails = () => {
+    if (guardrailInput === undefined) {
+      state._initialInputGuardrailsCompleted = true;
+    }
+  };
+  const input =
+    guardrailInput ??
+    (retainedUsers && Array.isArray(state._originalInput)
+      ? [...retainedUsers, ...state._originalInput]
+      : undefined);
+  const prefix =
+    retainedUsers &&
+    guardrailInput === undefined &&
+    Array.isArray(input) &&
+    guardrailDefs.length > 0
+      ? structuredClone(input.slice(0, retainedUsers.length + 1))
+      : undefined;
+  const runGroup = (group: InputGuardrailDefinition[], parallel = false) => {
+    const options = {
+      input,
+      onErrorObserved: parallel ? handlers.onParallelError : undefined,
+      onTripwireObserved: parallel ? handlers.onParallelTripwire : undefined,
+    };
+    if (!prefix || !Array.isArray(input))
+      return runInputGuardrails(state, group, options);
+    activeGuardrailPrefixes.set(input, prefix);
+    return runInputGuardrails(state, group, options).finally(() => {
+      activeGuardrailPrefixes.delete(input);
+    });
+  };
   if (guardrails.blocking.length > 0) {
-    await runInputGuardrails(state, guardrails.blocking);
+    await runGroup(guardrails.blocking);
   }
   if (guardrails.parallel.length > 0) {
-    handlers.onParallelStart?.();
-    const promise = runInputGuardrails(state, guardrails.parallel);
-    const parallelGuardrailPromise = promise.catch((err) => {
-      handlers.onParallelError?.(err);
-      return [];
-    });
-    return { parallelGuardrailPromise };
+    const parallelGuardrailPromise = runGroup(guardrails.parallel, true)
+      .then((results) => {
+        completeInitialInputGuardrails();
+        return results;
+      })
+      .catch(() => []);
+    handlers.onParallelPromise?.(parallelGuardrailPromise);
+  } else {
+    completeInitialInputGuardrails();
   }
-
-  return {};
 }
 
 function beginTurn<TContext, TAgent extends Agent<TContext, AgentOutputType>>(
@@ -163,11 +478,17 @@ function beginTurn<TContext, TAgent extends Agent<TContext, AgentOutputType>>(
   const resumingTurnInProgress =
     options.isResumedState && state._currentTurnInProgress === true;
 
-  // Do not advance the turn when resuming from an interruption; the next model call is
-  // still part of the same logical turn.
-  if (!isResumingFromInterruption && !resumingTurnInProgress) {
+  // Resolving approvals does not consume a turn, but the next model call does.
+  // Only resume an already-counted turn when its model work is still in progress.
+  if (!resumingTurnInProgress) {
     state._currentTurn++;
-    if (!options.isResumedState || !options.preserveTurnPersistenceOnResume) {
+    // Resumed approval work may have persisted items after the run-entry snapshot.
+    // Keep those offsets even when the checkpoint initially had none.
+    if (
+      !options.isResumedState ||
+      (!options.preserveTurnPersistenceOnResume &&
+        state._currentTurnPersistedItemCount === 0)
+    ) {
       state.resetTurnPersistence();
     } else if (
       state._currentTurnPersistedItemCount > state._generatedItems.length

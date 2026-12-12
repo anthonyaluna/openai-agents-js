@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { serializeTool, serializeHandoff } from '../../src/utils/serialize';
+import { tool, toolNamespace } from '../../src/tool';
+import { z } from 'zod';
 
 describe('serialize utilities', () => {
   it('serializes function tools', () => {
@@ -28,13 +30,47 @@ describe('serialize utilities', () => {
     const t: any = {
       type: 'computer',
       name: 'comp',
-      computer: { environment: 'node', dimensions: { width: 1, height: 2 } },
+      computer: {
+        environment: 'browser',
+        dimensions: [1, 2],
+        screenshot: async () => 'img',
+        click: async () => {},
+        doubleClick: async () => {},
+        drag: async () => {},
+        keypress: async () => {},
+        move: async () => {},
+        scroll: async () => {},
+        type: async () => {},
+        wait: async () => {},
+      },
     };
     expect(serializeTool(t)).toEqual({
       type: 'computer',
       name: 'comp',
-      environment: 'node',
-      dimensions: { width: 1, height: 2 },
+      environment: 'browser',
+      dimensions: [1, 2],
+    });
+  });
+
+  it('serializes GA computer tools without display metadata', () => {
+    const t: any = {
+      type: 'computer',
+      name: 'comp',
+      computer: {
+        screenshot: async () => 'img',
+        click: async () => {},
+        doubleClick: async () => {},
+        drag: async () => {},
+        keypress: async () => {},
+        move: async () => {},
+        scroll: async () => {},
+        type: async () => {},
+        wait: async () => {},
+      },
+    };
+    expect(serializeTool(t)).toEqual({
+      type: 'computer',
+      name: 'comp',
     });
   });
 
@@ -43,8 +79,8 @@ describe('serialize utilities', () => {
       type: 'computer',
       name: 'comp',
       computer: async () => ({
-        environment: 'node',
-        dimensions: { width: 1, height: 2 },
+        environment: 'browser',
+        dimensions: [1, 2],
       }),
     };
     expect(() => serializeTool(t)).toThrow(
@@ -76,12 +112,109 @@ describe('serialize utilities', () => {
     });
   });
 
+  it('serializes function tools with reserved built-in names', () => {
+    const parameterSchema = {
+      type: 'object',
+      properties: {},
+      required: [],
+      additionalProperties: false,
+    };
+
+    for (const name of [
+      'apply_patch',
+      'computer',
+      'computer_use_preview',
+      'shell',
+    ]) {
+      const t: any = {
+        type: 'function',
+        name,
+        description: `${name} compatibility wrapper`,
+        parameters: parameterSchema,
+        strict: true,
+      };
+
+      expect(serializeTool(t)).toEqual({
+        type: 'function',
+        name,
+        description: `${name} compatibility wrapper`,
+        parameters: parameterSchema,
+        strict: true,
+      });
+    }
+  });
+
   it('serializes hosted tools', () => {
     const t: any = { type: 'hosted_tool', name: 'bt', providerData: { a: 1 } };
     expect(serializeTool(t)).toEqual({
       type: 'hosted_tool',
       name: 'bt',
       providerData: { a: 1 },
+    });
+  });
+
+  it('serializes deferred and namespaced function tools', () => {
+    const deferredLookup = tool({
+      name: 'lookup_account',
+      description: 'Look up an account.',
+      parameters: z.object({
+        accountId: z.string(),
+      }),
+      deferLoading: true,
+      execute: async () => 'ok',
+    });
+    const namespacedLookup = tool({
+      name: 'lookup_account',
+      description: 'Look up an account.',
+      parameters: z.object({
+        accountId: z.string(),
+      }),
+      deferLoading: true,
+      execute: async () => 'ok',
+    });
+    const [crmLookup] = toolNamespace({
+      name: 'crm',
+      description: 'CRM tools',
+      tools: [namespacedLookup],
+    });
+
+    expect(serializeTool(deferredLookup)).toMatchObject({
+      type: 'function',
+      name: 'lookup_account',
+      description: 'Look up an account.',
+      deferLoading: true,
+    });
+    expect(serializeTool(deferredLookup)).not.toHaveProperty('namespace');
+
+    expect(serializeTool(crmLookup)).toMatchObject({
+      type: 'function',
+      name: 'lookup_account',
+      description: 'Look up an account.',
+      deferLoading: true,
+      namespace: 'crm',
+      namespaceDescription: 'CRM tools',
+    });
+  });
+
+  it('serializes function tool provider data', () => {
+    const providerLookup = tool({
+      name: 'provider_lookup',
+      description: 'Provider-specific lookup tool.',
+      parameters: z.object({
+        query: z.string(),
+      }),
+      providerData: {
+        anthropic: { deferLoading: true },
+      },
+      execute: async () => 'ok',
+    });
+
+    expect(serializeTool(providerLookup)).toMatchObject({
+      type: 'function',
+      name: 'provider_lookup',
+      providerData: {
+        anthropic: { deferLoading: true },
+      },
     });
   });
 

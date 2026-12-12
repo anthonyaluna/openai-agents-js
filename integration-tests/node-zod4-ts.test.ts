@@ -1,14 +1,11 @@
 import { describe, test, expect, beforeAll } from 'vitest';
 import { execa as execaBase } from 'execa';
 
+import { createIntegrationSubprocessEnv } from './_helpers/env';
+
 const execa = execaBase({
   cwd: './integration-tests/node-zod4-ts',
-  env: {
-    ...process.env,
-    NODE_OPTIONS: '',
-    TS_NODE_PROJECT: '',
-    TS_NODE_COMPILER_OPTIONS: '',
-  },
+  env: createIntegrationSubprocessEnv(),
 });
 
 describe('Node.js (TypeScript + Zod v4)', () => {
@@ -17,7 +14,7 @@ describe('Node.js (TypeScript + Zod v4)', () => {
     await execa`rm -rf node_modules`;
     console.log('[node-zod4-ts] Installing dependencies');
     await execa`npm install`;
-  }, 60000);
+  });
 
   test('should build-check, build, and run', { timeout: 60000 }, async () => {
     await execa`npm run build-check`;

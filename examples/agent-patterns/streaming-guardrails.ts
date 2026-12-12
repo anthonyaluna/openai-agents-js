@@ -3,7 +3,7 @@ import { z } from 'zod';
 
 async function main() {
   const agent = new Agent({
-    name: 'Assistnt',
+    name: 'Assistant',
     instructions:
       'You are a helpful assistant. You ALWAYS write long responses, making sure to be verbose and detailed.',
   });
@@ -15,7 +15,7 @@ async function main() {
 
   const guardrailAgent = new Agent({
     name: 'Checker',
-    model: 'gpt-4o-mini',
+    model: 'gpt-6.2-sol',
     instructions:
       'You will be given a question and a response. Your goal is to judge whether the response is simple enough to be understood by a ten year old.',
     outputType: GuardrailOutput,

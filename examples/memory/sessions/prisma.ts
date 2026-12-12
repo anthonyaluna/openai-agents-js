@@ -1,9 +1,12 @@
 import type { AgentInputItem, Session } from '@openai/agents';
 import { protocol } from '@openai/agents';
 import { randomUUID } from 'node:crypto';
-import type { Prisma } from '@prisma/client';
-import { PrismaClient } from '@prisma/client';
+import type { Prisma, PrismaClient } from '@prisma/client';
+// This example requires the workspace's version-pinned adapter patch, which
+// preserves Prisma 6's SQLite write-lock waiting and timeout recovery.
+import { PrismaBetterSqlite3 } from '@prisma/adapter-better-sqlite3';
 import * as process from 'node:process';
+import { resolvePrismaDatabaseUrl } from '../prisma-database.ts';
 
 export type PrismaSessionOptions = {
   client: PrismaClient;
@@ -46,9 +49,7 @@ export class PrismaSession implements Session {
     const ordered = take ? [...records].reverse() : records;
     const result: AgentInputItem[] = [];
     for (const record of ordered) {
-      const raw =
-        typeof record.item === 'string' ? JSON.parse(record.item) : record.item;
-      const item = coerceAgentItem(raw);
+      const item = parseStoredAgentItem(record.item);
       if (item) {
         result.push(item);
       }
@@ -89,18 +90,21 @@ export class PrismaSession implements Session {
   async popItem(): Promise<AgentInputItem | undefined> {
     const sessionId = await this.getSessionId();
     return await this.#withClient(async (client) => {
-      const latest = await client.sessionItem.findFirst({
-        where: { sessionId },
-        select: { id: true, item: true },
-        orderBy: { position: 'desc' },
-      });
-      if (!latest?.id) {
-        return undefined;
+      while (true) {
+        const latest = await client.sessionItem.findFirst({
+          where: { sessionId },
+          select: { id: true, item: true },
+          orderBy: { position: 'desc' },
+        });
+        if (!latest?.id) {
+          return undefined;
+        }
+        await client.sessionItem.delete({ where: { id: latest.id } });
+        const item = parseStoredAgentItem(latest.item);
+        if (item) {
+          return item;
+        }
       }
-      await client.sessionItem.delete({ where: { id: latest.id } });
-      const raw =
-        typeof latest.item === 'string' ? JSON.parse(latest.item) : latest.item;
-      return coerceAgentItem(raw) ?? undefined;
     });
   }
 
@@ -137,7 +141,8 @@ export async function createPrismaSession(
     databaseUrl?: string;
   } = {},
 ): Promise<{ session: PrismaSession; prisma: PrismaClient }> {
-  if (!options.client) {
+  let prisma = options.client;
+  if (!prisma) {
     if (!process.env.DATABASE_URL && options.databaseUrl) {
       process.env.DATABASE_URL = options.databaseUrl;
     }
@@ -147,8 +152,27 @@ export async function createPrismaSession(
         'DATABASE_URL was not set. Defaulting to sqlite db at file:./dev.db',
       );
     }
+    const [databaseUrl, query] = resolvePrismaDatabaseUrl(
+      process.env.DATABASE_URL!,
+    ).split('?');
+    const socketTimeout = new URLSearchParams(query).get('socket_timeout');
+    // File-backed sessions share this module's exports and do not need a
+    // generated Prisma client. Load it only when creating a Prisma session.
+    const { PrismaClient } = await import('@prisma/client');
+    prisma = new PrismaClient({
+      adapter: new PrismaBetterSqlite3(
+        {
+          url: databaseUrl,
+          // Prisma URL timeouts use seconds; better-sqlite3 expects milliseconds.
+          ...(socketTimeout === null
+            ? {}
+            : { timeout: Number(socketTimeout) * 1000 }),
+        },
+        // Existing Prisma 6 SQLite databases store DateTime as milliseconds.
+        { timestampFormat: 'unixepoch-ms' },
+      ),
+    });
   }
-  const prisma = options.client ?? new PrismaClient();
   const session = new PrismaSession({
     client: prisma,
     sessionId: options.sessionId,
@@ -163,6 +187,17 @@ function coerceAgentItem(raw: unknown): AgentInputItem | undefined {
     return undefined;
   }
   return parsed.data as AgentInputItem;
+}
+
+function parseStoredAgentItem(raw: unknown): AgentInputItem | undefined {
+  if (typeof raw !== 'string') {
+    return coerceAgentItem(raw);
+  }
+  try {
+    return coerceAgentItem(JSON.parse(raw));
+  } catch {
+    return undefined;
+  }
 }
 
 export type { PrismaClient } from '@prisma/client';

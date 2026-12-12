@@ -3,6 +3,13 @@ import OpenAI from 'openai';
 export type WebSearchTool = Omit<OpenAI.Responses.WebSearchTool, 'type'> & {
   type: 'web_search';
   name: 'web_search' | 'web_search_preview' | (string & {});
+  // The Responses API supports these fields, but openai-node typings do not expose them yet.
+  external_web_access?: boolean;
+  search_content_types?: Array<'text' | 'image'>;
+  image_settings?: {
+    max_results?: number;
+    caption?: boolean;
+  };
 };
 
 export type FileSearchTool = Omit<OpenAI.Responses.FileSearchTool, 'type'> & {
@@ -17,6 +24,16 @@ export type CodeInterpreterTool = Omit<
 > & {
   type: 'code_interpreter';
   name: 'code_interpreter' | (string & {});
+  include_outputs?: boolean;
+};
+
+export type ProgrammaticToolCallingTool = {
+  type: 'programmatic_tool_calling';
+};
+
+export type ToolSearchTool = Omit<OpenAI.Responses.ToolSearchTool, 'type'> & {
+  type: 'tool_search';
+  name: 'tool_search';
 };
 
 export type ImageGenerationTool = Omit<

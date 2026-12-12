@@ -1,10 +1,25 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import {
-  OpenAITracingExporter,
-  _openAITracingExporterTestUtils,
-} from '../src/openaiTracingExporter';
+import { _tracingFieldProcessingTestUtils } from '../src/tracingFieldProcessing';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { OpenAITracingExporter } from '../src/openaiTracingExporter';
 import { HEADERS } from '../src/defaults';
-import { createCustomSpan } from '@openai/agents-core';
+import { z } from 'zod';
+import {
+  ScriptedModel,
+  assistantMessage,
+  functionCall,
+} from '@openai/agents-core/testing';
+import {
+  Agent,
+  Runner,
+  setTraceProcessors,
+  setTracingDisabled,
+  tool,
+  BatchTraceProcessor,
+  createCustomSpan,
+  MultiTracingProcessor,
+  Span,
+  Trace,
+} from '@openai/agents-core';
 import logger from '../src/logger';
 
 describe('OpenAITracingExporter', () => {
@@ -30,6 +45,67 @@ describe('OpenAITracingExporter', () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('keeps opted-in function call IDs out of hosted trace payloads', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal('fetch', fetchMock);
+    const callId = 'synthetic-call-id';
+    const onFunctionToolCallId = vi.fn();
+    const exporter = new OpenAITracingExporter({ apiKey: 'synthetic' });
+    const batch = new BatchTraceProcessor(exporter);
+    setTracingDisabled(false);
+    setTraceProcessors([
+      batch,
+      {
+        async onSpanStart() {},
+        async onSpanEnd() {},
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+        onFunctionToolCallId,
+      },
+    ]);
+    try {
+      const agent = new Agent({
+        name: 'Lookup',
+        model: new ScriptedModel([
+          [functionCall('lookup', {}, { callId })],
+          [assistantMessage('done')],
+        ]),
+        tools: [
+          tool({
+            name: 'lookup',
+            description: 'Look up a value.',
+            parameters: z.object({}),
+            execute: () => 'ok',
+          }),
+        ],
+      });
+      await new Runner({ traceIncludeSensitiveData: true }).run(agent, 'go');
+      await batch.forceFlush();
+      expect(onFunctionToolCallId).toHaveBeenCalledExactlyOnceWith(
+        expect.any(Span),
+        callId,
+      );
+      const [span] = onFunctionToolCallId.mock.calls[0];
+      const items = fetchMock.mock.calls.flatMap(
+        ([, init]) => JSON.parse(init.body).data,
+      );
+      const exported = items.find((item) => item.id === span.spanId);
+      expect(exported.span_data).toEqual({
+        type: 'function',
+        name: 'lookup',
+        input: '{}',
+        output: 'ok',
+      });
+      expect(JSON.stringify(exported)).not.toContain(callId);
+    } finally {
+      setTraceProcessors([]);
+      setTracingDisabled(true);
+      vi.unstubAllGlobals();
+    }
   });
 
   it('skips export when no apiKey', async () => {
@@ -1112,7 +1188,7 @@ describe('OpenAITracingExporter', () => {
 
   it('deletes mapping children when child budget is zero', () => {
     const truncated =
-      _openAITracingExporterTestUtils.truncateMappingForJsonLimit(
+      _tracingFieldProcessingTestUtils.truncateMappingForJsonLimit(
         { a: {}, b: {} },
         0,
       );
@@ -1122,7 +1198,7 @@ describe('OpenAITracingExporter', () => {
 
   it('truncates mapping children stored under empty-string keys', () => {
     const truncated =
-      _openAITracingExporterTestUtils.truncateMappingForJsonLimit(
+      _tracingFieldProcessingTestUtils.truncateMappingForJsonLimit(
         { '': 'x'.repeat(maxFieldBytes), keep: 'y' },
         128,
       );
@@ -1135,12 +1211,298 @@ describe('OpenAITracingExporter', () => {
   });
 
   it('deletes list children when child budget is zero', () => {
-    const truncated = _openAITracingExporterTestUtils.truncateListForJsonLimit(
+    const truncated = _tracingFieldProcessingTestUtils.truncateListForJsonLimit(
       [{}, {}],
       0,
     );
 
     expect(truncated).toEqual([]);
+  });
+
+  describe('transient trace export retries', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-09-20T00:00:00Z'));
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      vi.spyOn(logger, 'error').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    });
+
+    const makeExporter = (options = {}) =>
+      new OpenAITracingExporter({
+        apiKey: 'synthetic-key',
+        endpoint: 'https://example.test/ingest',
+        maxRetries: 3,
+        baseDelay: 100,
+        maxDelay: 5000,
+        ...options,
+      });
+
+    it('retries the same valid items when custom span data cannot be encoded', async () => {
+      const metadata = { version: 1 };
+      const first = new Trace({ name: 'first', metadata });
+      const last = new Trace({ name: 'last' });
+      const data: Record<string, unknown> = {};
+      data.self = data;
+      const span = new Span(
+        {
+          traceId: first.traceId,
+          data: { type: 'custom', name: 'cycle', data },
+        },
+        new MultiTracingProcessor(),
+      );
+      const fetchMock = vi
+        .fn()
+        .mockImplementationOnce(() => {
+          metadata.version = 2;
+          return Promise.resolve(new Response(null, { status: 503 }));
+        })
+        .mockResolvedValueOnce(new Response(null, { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const exported = makeExporter().export([first, span, last]);
+      await vi.runAllTimersAsync();
+      await exported;
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const body = fetchMock.mock.calls[0][1].body;
+      expect(JSON.parse(body).data).toEqual([
+        expect.objectContaining({
+          id: first.traceId,
+          metadata: { version: 1 },
+        }),
+        expect.objectContaining({ id: last.traceId }),
+      ]);
+      expect(fetchMock.mock.calls[1][1].body).toBe(body);
+      expect(span.spanData.data.self).toBe(data);
+    });
+
+    it('skips an unencodable key group without delaying the next request', async () => {
+      const metadata = { requestId: BigInt(42) };
+      const invalid = new Trace({ metadata, tracingApiKey: 'first-key' });
+      const valid = new Trace({ name: 'next', tracingApiKey: 'next-key' });
+      const fetchMock = vi.fn().mockResolvedValue(new Response(null));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const start = Date.now();
+      const exported = makeExporter().export([invalid, valid]);
+      await vi.runAllTimersAsync();
+      await exported;
+
+      expect(Date.now()).toBe(start);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const { headers, body } = fetchMock.mock.calls[0][1];
+      expect(headers.Authorization).toBe('Bearer next-key');
+      expect(JSON.parse(body).data).toEqual([valid.toJSON()]);
+      expect(invalid.metadata).toBe(metadata);
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        '[non-fatal] Tracing: skipped 1 of 1 items during serialization.',
+      );
+    });
+
+    it.each([
+      [408, undefined],
+      [409, undefined],
+      [429, undefined],
+      [400, ' TrUe '],
+    ] as const)(
+      'recovers from %s with x-should-retry=%s and the same batch',
+      async (status, advice) => {
+        const response = new Response('synthetic-response', {
+          status,
+          headers: advice ? { 'x-should-retry': advice } : undefined,
+        });
+        const fetchMock = vi
+          .fn()
+          .mockResolvedValueOnce(response)
+          .mockResolvedValueOnce(new Response(null, { status: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+        const exported = makeExporter().export([fakeSpan]);
+        await vi.advanceTimersByTimeAsync(100);
+        await exported;
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(fetchMock.mock.calls[1][1].body).toBe(
+          fetchMock.mock.calls[0][1].body,
+        );
+        expect(JSON.parse(fetchMock.mock.calls[1][1].body).data).toEqual([
+          fakeSpan.toJSON(),
+        ]);
+        expect(response.bodyUsed).toBe(true);
+      },
+    );
+
+    it('retains maxRetries as the total attempt limit', async () => {
+      const fetchMock = vi
+        .fn()
+        .mockImplementation(async () => new Response(null, { status: 429 }));
+      vi.stubGlobal('fetch', fetchMock);
+      const exported = makeExporter().export([fakeSpan]);
+      await vi.runAllTimersAsync();
+      await exported;
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(logger.error).toHaveBeenCalledWith(
+        'Tracing: failed to export traces after 3 attempts',
+      );
+    });
+
+    it.each([
+      [400, 'false'],
+      [429, ' FaLsE '],
+      [503, 'false'],
+    ])('stops on %s with x-should-retry=%s', async (status, advice) => {
+      const fetchMock = vi.fn().mockImplementation(
+        async () =>
+          new Response('SYNTHETIC_PRIVATE_BODY', {
+            status,
+            headers: { 'x-should-retry': advice, 'retry-after': '3' },
+          }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      vi.spyOn(logger, 'dontLogModelData', 'get').mockReturnValue(true);
+      await makeExporter().export([fakeSpan]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(JSON.stringify(vi.mocked(logger.error).mock.calls)).not.toContain(
+        'SYNTHETIC_PRIVATE_BODY',
+      );
+    });
+
+    it('preserves a retry veto when reading the error body fails', async () => {
+      vi.spyOn(logger, 'dontLogModelData', 'get').mockReturnValue(false);
+      vi.spyOn(logger, 'dontLogToolData', 'get').mockReturnValue(false);
+      const fetchMock = vi.fn().mockImplementation(
+        async () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.error(new Error('SYNTHETIC_PRIVATE_BODY_FAILURE'));
+              },
+            }),
+            { status: 429, headers: { 'x-should-retry': 'false' } },
+          ),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      const exported = makeExporter().export([fakeSpan]);
+      await vi.runAllTimersAsync();
+      await exported;
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(logger.error).toHaveBeenCalledWith(
+        '[non-fatal] Tracing client error 429. Response data could not be read.',
+      );
+      expect(JSON.stringify(vi.mocked(logger.error).mock.calls)).not.toContain(
+        'SYNTHETIC_PRIVATE_BODY_FAILURE',
+      );
+    });
+
+    it.each([
+      [429, { 'retry-after': '3' }, 3000],
+      [429, { 'retry-after-ms': '1500', 'retry-after': '3' }, 1500],
+      [429, { 'retry-after-ms': 'bad', 'retry-after': '2' }, 2000],
+      [429, { 'retry-after': 'Sun, 20 Sep 2026 00:00:02 GMT' }, 2000],
+      [429, { 'retry-after': '600' }, 5000],
+      [429, { 'retry-after': 'soon' }, 100],
+      [429, { 'retry-after': '-1' }, 100],
+      [429, { 'retry-after': 'Infinity' }, 100],
+      [429, { 'retry-after-ms': 'Infinity' }, 100],
+      [429, { 'retry-after': '1e309' }, 100],
+      [429, { 'retry-after': '0' }, 100],
+      [429, { 'retry-after': 'Sat, 19 Sep 2026 00:00:00 GMT' }, 100],
+      [503, { 'retry-after': '3' }, 3000],
+      [503, { 'retry-after-ms': '1500' }, 1500],
+      [400, { 'x-should-retry': 'true', 'retry-after': '2' }, 2000],
+    ] as const)(
+      'honors bounded guidance for %s: %j',
+      async (status, headers, waitMs) => {
+        const fetchMock = vi
+          .fn()
+          .mockResolvedValueOnce(
+            new Response('SYNTHETIC_PRIVATE_BODY', { status, headers }),
+          )
+          .mockResolvedValueOnce(new Response(null, { status: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+        const exported = makeExporter().export([fakeSpan]);
+        await vi.advanceTimersByTimeAsync(waitMs - 1);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        await exported;
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(JSON.stringify(vi.mocked(logger.warn).mock.calls)).not.toContain(
+          'SYNTHETIC_PRIVATE_BODY',
+        );
+      },
+    );
+
+    it('does not retain previous response guidance', async () => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(null, { status: 429, headers: { 'retry-after': '3' } }),
+        )
+        .mockResolvedValueOnce(new Response(null, { status: 503 }))
+        .mockResolvedValueOnce(new Response(null, { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+      const exported = makeExporter().export([fakeSpan]);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(200);
+      await exported;
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
+    it('aborts a server-directed delay without another request', async () => {
+      const controller = new AbortController();
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValue(
+          new Response(null, { status: 429, headers: { 'retry-after': '3' } }),
+        );
+      vi.stubGlobal('fetch', fetchMock);
+      const exported = makeExporter().export([fakeSpan], controller.signal);
+      await vi.advanceTimersByTimeAsync(1);
+      controller.abort();
+      await exported;
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each([true, false])(
+      'bounds final processor drain; recovery=%s',
+      async (recovers) => {
+        const fetchMock = vi
+          .fn()
+          .mockResolvedValueOnce(
+            new Response(null, {
+              status: 429,
+              headers: { 'retry-after-ms': recovers ? '100' : '3000' },
+            }),
+          )
+          .mockResolvedValueOnce(new Response(null, { status: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+        const processor = new BatchTraceProcessor(makeExporter(), {
+          scheduleDelay: 10000,
+        });
+        await processor.onSpanEnd(fakeSpan);
+        const shutdown = processor.shutdown(1000);
+        await vi.advanceTimersByTimeAsync(1000);
+        await shutdown;
+        await vi.advanceTimersByTimeAsync(10000);
+        expect(fetchMock).toHaveBeenCalledTimes(recovers ? 2 : 1);
+        expect(vi.getTimerCount()).toBe(0);
+        if (recovers) {
+          expect(fetchMock.mock.calls[1][1].body).toBe(
+            fetchMock.mock.calls[0][1].body,
+          );
+        }
+      },
+    );
   });
 
   it('retries on server errors', async () => {
@@ -1171,6 +1533,47 @@ describe('OpenAITracingExporter', () => {
     warnSpy.mockRestore();
   });
 
+  it('stops retrying when aborted during retry backoff', async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    const item = fakeSpan;
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 500,
+      text: async () => 'err',
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const exporter = new OpenAITracingExporter({
+        apiKey: 'key2',
+        endpoint: 'url',
+        maxRetries: 3,
+        baseDelay: 1000,
+        maxDelay: 1000,
+      });
+      const controller = new AbortController();
+      const exportPromise = exporter.export([item], controller.signal);
+
+      await vi.waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      });
+      controller.abort();
+      await exportPromise;
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        '[non-fatal] Tracing: server error 500, retrying.',
+      );
+      expect(errorSpy).toHaveBeenCalledWith('Tracing: request aborted');
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('stops on client error', async () => {
     const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
     const item = fakeSpan;
@@ -1186,9 +1589,134 @@ describe('OpenAITracingExporter', () => {
     await exporter.export([item]);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(errorSpy).toHaveBeenCalledWith(
-      '[non-fatal] Tracing client error 400: bad',
+      '[non-fatal] Tracing client error 400. Response data is redacted.',
     );
     errorSpy.mockRestore();
+  });
+
+  it.each([
+    [true, false],
+    [false, true],
+    [true, true],
+  ])(
+    'does not inspect client-error bodies when model=%s or tool=%s logging is disabled',
+    async (dontLogModelData, dontLogToolData) => {
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      vi.spyOn(logger, 'dontLogModelData', 'get').mockReturnValue(
+        dontLogModelData,
+      );
+      vi.spyOn(logger, 'dontLogToolData', 'get').mockReturnValue(
+        dontLogToolData,
+      );
+      const text = vi.fn(async () => 'SECRET_TRACE_CLIENT_BODY_123');
+      const cancel = vi.fn(async () => {});
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        text,
+        body: { cancel },
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const exporter = new OpenAITracingExporter({
+        apiKey: 'key3',
+        endpoint: 'u',
+        maxRetries: 2,
+      });
+
+      await exporter.export([fakeSpan]);
+
+      expect(text).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalledWith(
+        '[non-fatal] Tracing client error 400. Response data is redacted.',
+      );
+      expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(
+        'SECRET_TRACE_CLIENT_BODY_123',
+      );
+    },
+  );
+
+  it('respects an opt-out while reading the tracing error body', async () => {
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    vi.stubEnv('OPENAI_AGENTS_DONT_LOG_MODEL_DATA', '0');
+    vi.stubEnv('OPENAI_AGENTS_DONT_LOG_TOOL_DATA', '0');
+    const secret = 'private-trace-error-body';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        async text() {
+          await Promise.resolve();
+          vi.stubEnv('OPENAI_AGENTS_DONT_LOG_TOOL_DATA', '1');
+          return secret;
+        },
+      }),
+    );
+    try {
+      await new OpenAITracingExporter({ apiKey: 'key3', endpoint: 'u' }).export(
+        [fakeSpan],
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(secret);
+    expect(errorSpy).toHaveBeenCalledWith(
+      '[non-fatal] Tracing client error 400. Response data is redacted.',
+    );
+  });
+
+  it('keeps tracing client errors non-fatal when response cancellation fails', async () => {
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    vi.spyOn(logger, 'dontLogModelData', 'get').mockReturnValue(true);
+    vi.spyOn(logger, 'dontLogToolData', 'get').mockReturnValue(false);
+    const secret = 'SECRET_TRACE_CANCEL_FAILURE_123';
+    const text = vi.fn(async () => secret);
+    const cancel = vi.fn().mockRejectedValue(new Error(secret));
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 400,
+      text,
+      body: { cancel },
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const exporter = new OpenAITracingExporter({
+      apiKey: 'key3',
+      endpoint: 'u',
+      maxRetries: 2,
+    });
+
+    await expect(exporter.export([fakeSpan])).resolves.toBeUndefined();
+
+    expect(text).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith(
+      '[non-fatal] Tracing client error 400. Response data is redacted.',
+    );
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(secret);
+  });
+
+  it('redacts tracing request failures when sensitive logging is disabled', async () => {
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    vi.spyOn(logger, 'dontLogModelData', 'get').mockReturnValue(false);
+    vi.spyOn(logger, 'dontLogToolData', 'get').mockReturnValue(true);
+    const secret = 'SECRET_TRACE_REQUEST_FAILURE_123';
+    const fetchMock = vi.fn().mockRejectedValue(new Error(secret));
+    vi.stubGlobal('fetch', fetchMock);
+    const exporter = new OpenAITracingExporter({
+      apiKey: 'key3',
+      endpoint: 'u',
+      maxRetries: 1,
+    });
+
+    await exporter.export([fakeSpan]);
+
+    expect(errorSpy).toHaveBeenCalledWith(
+      '[non-fatal] Tracing: request failed:',
+      'object',
+    );
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(secret);
   });
 
   it('uses item-level API keys when exporting', async () => {
@@ -1261,7 +1789,9 @@ describe('OpenAITracingExporter', () => {
 
   it('setDefaultOpenAITracingExporter registers processor', async () => {
     const setTraceProcessors = vi.fn();
-    const BatchTraceProcessor = vi.fn().mockImplementation((exp) => ({ exp }));
+    const BatchTraceProcessor = vi.fn().mockImplementation(function (exp) {
+      return { exp };
+    });
     vi.resetModules();
     vi.doMock('@openai/agents-core', async () => {
       const actual = await vi.importActual<any>('@openai/agents-core');

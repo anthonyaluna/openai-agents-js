@@ -1,14 +1,33 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import type { RealtimeClientMessage } from '../src/clientMessages';
-import { OpenAIRealtimeBase } from '../src/openaiRealtimeBase';
+import type OpenAI from 'openai';
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeEach,
+  afterEach,
+  expectTypeOf,
+} from 'vitest';
+import type { MessageEvent as WebSocketMessageEvent } from 'ws';
+import type { RealtimeClientMessage, RealtimeSessionConfig } from '../src';
+import {
+  DEFAULT_OPENAI_REALTIME_SESSION_CONFIG,
+  OpenAIRealtimeBase,
+} from '../src/openaiRealtimeBase';
 import logger from '../src/logger';
+import { responseDoneEventSchema } from '../src/openaiRealtimeEvents';
+import { hostedMcpTool, tool } from '@openai/agents-core';
+import { z } from 'zod';
+import { RealtimeAgent } from '../src/realtimeAgent';
+import { RealtimeSession } from '../src/realtimeSession';
+import type { RealtimeTransportLayer } from '../src/transportLayer';
 
 class TestBase extends OpenAIRealtimeBase {
   status: 'connected' | 'disconnected' | 'connecting' | 'disconnecting' =
     'connected';
   events: RealtimeClientMessage[] = [];
   afterAudioDoneCalled = 0;
-  connect = vi.fn(async () => {});
+  connect = vi.fn<RealtimeTransportLayer['connect']>(async () => {});
   sendEvent(event: RealtimeClientMessage) {
     this.events.push(event);
   }
@@ -24,6 +43,14 @@ class TestBase extends OpenAIRealtimeBase {
   }
 }
 
+class VoidMessageOverrideTransport extends TestBase {
+  protected override _onMessage(
+    event: MessageEvent | WebSocketMessageEvent,
+  ): void {
+    super._onMessage(event);
+  }
+}
+
 function createToolCall() {
   return {
     type: 'function_call' as const,
@@ -31,6 +58,7 @@ function createToolCall() {
     callId: 'c1',
     name: 'tool',
     arguments: '{}',
+    responseId: 'response-1',
   };
 }
 
@@ -42,6 +70,7 @@ describe('OpenAIRealtimeBase helpers', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -52,6 +81,112 @@ describe('OpenAIRealtimeBase helpers', () => {
 
     expect(key1).toBe('fromCtor');
     expect(key2).toBe('override');
+  });
+
+  it('allows void-returning _onMessage overrides for subclasses', () => {
+    const transport = new VoidMessageOverrideTransport();
+
+    expect(transport).toBeInstanceOf(OpenAIRealtimeBase);
+    expectTypeOf(transport).toMatchTypeOf<OpenAIRealtimeBase>();
+  });
+
+  it.each([
+    'function_call',
+    'item_update',
+    'item_deleted',
+    'usage_update',
+    'turn_started',
+    'turn_done',
+    'mcp_tools_listed',
+    'mcp_approval_request',
+    'mcp_tool_call_completed',
+    'connected',
+    'disconnected',
+    'connection_change',
+    'audio',
+    'audio_done',
+    'audio_interrupted',
+    'audio_transcript_delta',
+    'output_text_delta',
+  ])('does not dispatch provider frames into the local %s channel', (type) => {
+    const base = new TestBase();
+    const raw = vi.fn();
+    const local = vi.fn();
+    base.on('*', raw);
+    base.on(type, local);
+    const payload = {
+      type,
+      id: 'i',
+      itemId: 'i',
+      responseId: 'r',
+      callId: 'c',
+      name: 'tool',
+      arguments: '{}',
+    };
+    (base as any)._onMessage({ data: JSON.stringify(payload) });
+    expect(raw).toHaveBeenCalledExactlyOnceWith(payload);
+    expect(local).not.toHaveBeenCalled();
+    expect(base.events).toEqual([]);
+  });
+
+  it('delivers future provider notifications without duplicating wildcard events', () => {
+    const base = new TestBase();
+    const raw = vi.fn();
+    const future = vi.fn();
+    base.on('*', raw);
+    base.on('future.notification', future);
+    const payload = { type: 'future.notification', extra: true };
+    (base as any)._onMessage({ data: JSON.stringify(payload) });
+    expect(future).toHaveBeenCalledExactlyOnceWith(payload);
+    (base as any)._onMessage({ data: JSON.stringify({ type: '*' }) });
+    expect(raw).toHaveBeenCalledTimes(2);
+  });
+
+  it('isolates typed events from mutations to raw wildcard events', () => {
+    const base = new TestBase();
+    const typedEvents: any[] = [];
+    const payload = {
+      type: 'session.updated',
+      event_id: 'evt_1',
+      session: {
+        id: 'session_1',
+        instructions: 'original instructions',
+        provider_nested: { value: 'original value' },
+      },
+      provider_top_level: 123,
+    };
+    const rawListener = vi.fn((event: any) => {
+      expect(event).toEqual(payload);
+      event.session.instructions = 'mutated by raw listener';
+      event.session.provider_nested.value = 'mutated by raw listener';
+    });
+    base.on('*', rawListener);
+    base.on('session.updated', (event) => typedEvents.push(event));
+
+    (base as any)._onMessage({ data: JSON.stringify(payload) });
+
+    expect(rawListener).toHaveBeenCalledOnce();
+    expect(typedEvents).toEqual([payload]);
+    expect((base as any)._rawSessionConfig).toEqual(payload.session);
+  });
+
+  it('clones raw events when structuredClone is unavailable', () => {
+    vi.stubGlobal('structuredClone', undefined);
+    const base = new TestBase();
+    const rawListener = vi.fn();
+    base.on('*', rawListener);
+
+    (base as any)._onMessage({
+      data: JSON.stringify({
+        type: 'session.updated',
+        session: { id: 'session_1', instructions: 'hello' },
+      }),
+    });
+
+    expect(rawListener).toHaveBeenCalledWith({
+      type: 'session.updated',
+      session: { id: 'session_1', instructions: 'hello' },
+    });
   });
 
   it('merges session config defaults', () => {
@@ -65,6 +200,66 @@ describe('OpenAIRealtimeBase helpers', () => {
     expect(config.audio?.input?.format).toBeDefined();
     expect(config.audio?.output?.format).toBeDefined();
     expect(config.audio?.output?.voice).toBeUndefined();
+  });
+
+  it('uses gpt-realtime-2.1 as the default model', () => {
+    const base = new TestBase();
+    const config = (base as any)._getMergedSessionConfig({});
+
+    expect(config.model).toBe('gpt-realtime-2.1');
+  });
+
+  it('maps reasoning-capable realtime session settings', () => {
+    const base = new TestBase();
+    const config = (base as any)._getMergedSessionConfig({
+      model: 'gpt-realtime-2.1',
+      parallelToolCalls: false,
+      reasoning: { effort: 'low' },
+    });
+
+    expect(config.model).toBe('gpt-realtime-2.1');
+    expect(config.parallel_tool_calls).toBe(false);
+    expect(config.reasoning).toEqual({ effort: 'low' });
+  });
+
+  it('forwards GA input audio transcription options', () => {
+    const base = new TestBase();
+    const contextualTranscriptionConfig = {
+      audio: {
+        input: {
+          transcription: {
+            model: 'gpt-transcribe',
+            keywords: ['LegalOn', 'TomoniAI'],
+            languages: ['ja', 'en'],
+            prompt: 'A Japanese conversation about LegalOn and TomoniAI.',
+          },
+        },
+      },
+    } satisfies Partial<RealtimeSessionConfig>;
+    const lowLatencyTranscriptionConfig = {
+      audio: {
+        input: {
+          transcription: {
+            model: 'gpt-live-transcribe',
+            delay: 'low',
+          },
+        },
+      },
+    } satisfies Partial<RealtimeSessionConfig>;
+
+    const contextualPayload = base.buildSessionPayload(
+      contextualTranscriptionConfig,
+    );
+    const lowLatencyPayload = base.buildSessionPayload(
+      lowLatencyTranscriptionConfig,
+    );
+
+    expect(contextualPayload.audio?.input?.transcription).toEqual(
+      contextualTranscriptionConfig.audio.input.transcription,
+    );
+    expect(lowLatencyPayload.audio?.input?.transcription).toEqual(
+      lowLatencyTranscriptionConfig.audio.input.transcription,
+    );
   });
 
   it('preserves explicit null audio input config values', () => {
@@ -82,6 +277,29 @@ describe('OpenAIRealtimeBase helpers', () => {
     expect(config.audio?.input?.noise_reduction).toBeNull();
     expect(config.audio?.input?.transcription).toBeNull();
     expect(config.audio?.input?.turn_detection).toBeNull();
+  });
+
+  it('treats null audio channels as unset when building config', () => {
+    const base = new TestBase();
+    const config = (base as any)._getMergedSessionConfig({
+      audio: {
+        input: null,
+        output: null,
+      },
+    });
+
+    expect(config.audio?.input?.format).toEqual(
+      DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.input?.format,
+    );
+    expect(config.audio?.input?.transcription).toEqual(
+      DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.input?.transcription,
+    );
+    expect(config.audio?.output?.format).toEqual(
+      DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.output?.format,
+    );
+    expect(config.audio?.output?.speed).toEqual(
+      DEFAULT_OPENAI_REALTIME_SESSION_CONFIG.audio?.output?.speed,
+    );
   });
 
   it('preserves falsy turn detection values when building payload', () => {
@@ -123,11 +341,237 @@ describe('OpenAIRealtimeBase helpers', () => {
     expect(session?.audio?.output?.voice).toBe('echo');
   });
 
+  it('preserves released omission for empty tools and supports raw tool overrides', () => {
+    const base = new TestBase();
+    base.updateSessionConfig({ instructions: 'Updated instructions' });
+    expect(base.events[0]).toMatchObject({ type: 'session.update' });
+    expect(base.events[0]).toHaveProperty('session');
+    expect(base.events[0]).not.toHaveProperty('session.tools');
+
+    base.updateSessionConfig({ tools: [] });
+    expect(base.events[1]).not.toHaveProperty('session.tools');
+
+    base.updateSessionConfig({ tools: [], providerData: { tools: [] } });
+    expect(base.events[2]).toHaveProperty('session.tools', []);
+  });
+
+  it.each(['omitted', 'empty', 'disabled'] as const)(
+    'preserves initial tool configuration when tools are %s',
+    async (toolConfig) => {
+      const tools =
+        toolConfig === 'omitted'
+          ? undefined
+          : toolConfig === 'empty'
+            ? []
+            : [
+                tool({
+                  name: 'disabled',
+                  description: 'A disabled tool.',
+                  parameters: z.object({}),
+                  isEnabled: false,
+                  execute: async () => 'disabled',
+                }),
+              ];
+      const agent = new RealtimeAgent({
+        name: 'Prompt agent',
+        prompt: { promptId: 'pmpt_example' },
+        tools,
+      });
+      const transport = new TestBase();
+      transport.connect.mockImplementation(async (options) => {
+        transport.updateSessionConfig(options.initialSessionConfig ?? {});
+      });
+      const session = new RealtimeSession(agent, { transport });
+
+      try {
+        const initialConfig = await RealtimeSession.computeInitialSessionConfig(
+          agent,
+          { transport },
+        );
+        const initialPayload = transport.buildSessionPayload(initialConfig);
+        expect(initialPayload).toMatchObject({
+          prompt: { id: 'pmpt_example' },
+        });
+        expect(initialConfig.tools).toEqual([]);
+        expect(initialPayload).not.toHaveProperty('tools');
+
+        await session.connect({ apiKey: 'test-key' });
+        expect(transport.events[0]).toMatchObject({
+          type: 'session.update',
+          session: { prompt: { id: 'pmpt_example' } },
+        });
+        expect(transport.events[0]).not.toHaveProperty('session.tools');
+
+        await session.updateAgent(new RealtimeAgent({ name: 'Target' }));
+        expect(transport.events[1]).toMatchObject({
+          type: 'session.update',
+          session: { tools: [] },
+        });
+      } finally {
+        session.close();
+      }
+    },
+  );
+
+  describe.each(['updateAgent', 'handoff'] as const)(
+    '%s tool ownership',
+    (transition) => {
+      it.each([
+        {
+          label: 'tool-less',
+          prompt: undefined,
+          tools: undefined,
+          inherits: false,
+        },
+        {
+          label: 'prompt-owned',
+          prompt: async () => ({ promptId: 'pmpt_target' }),
+          tools: undefined,
+          inherits: true,
+        },
+        {
+          label: 'explicit empty',
+          prompt: { promptId: 'pmpt_target' },
+          tools: [],
+          inherits: true,
+        },
+        {
+          label: 'all disabled',
+          prompt: { promptId: 'pmpt_target' },
+          tools: [
+            tool({
+              name: 'disabled',
+              description: 'A disabled tool.',
+              parameters: z.object({}),
+              isEnabled: false,
+              execute: async () => 'disabled',
+            }),
+          ],
+          inherits: true,
+        },
+      ])(
+        'sends the expected tools for a $label target',
+        async ({ prompt, tools, inherits }) => {
+          const target = new RealtimeAgent({ name: 'Target', prompt, tools });
+          const source = new RealtimeAgent({
+            name: 'Source',
+            tools: [
+              hostedMcpTool({
+                serverLabel: 'example',
+                serverUrl: 'https://example.invalid/mcp',
+                requireApproval: 'always',
+              }),
+            ],
+            handoffs: [target],
+          });
+          // Mock network I/O while retaining the provider's session payload conversion.
+          const transport = new TestBase();
+          transport.connect.mockImplementation(async (options) => {
+            transport.updateSessionConfig(options.initialSessionConfig ?? {});
+          });
+          const session = new RealtimeSession(source, {
+            transport,
+            config: { providerData: { max_output_tokens: 256 } },
+          });
+
+          try {
+            await session.connect({ apiKey: 'test-key' });
+            expect(transport.events).toContainEqual(
+              expect.objectContaining({
+                type: 'session.update',
+                session: expect.objectContaining({
+                  tools: expect.arrayContaining([
+                    expect.objectContaining({
+                      type: 'mcp',
+                      server_label: 'example',
+                    }),
+                    expect.objectContaining({
+                      type: 'function',
+                      name: 'transfer_to_Target',
+                    }),
+                  ]),
+                }),
+              }),
+            );
+            transport.events.length = 0;
+
+            if (transition === 'updateAgent') {
+              await session.updateAgent(target);
+            } else {
+              transport.emit('function_call', {
+                type: 'function_call',
+                name: 'transfer_to_Target',
+                callId: 'handoff-call',
+                arguments: '{}',
+                responseId: 'handoff-response',
+              });
+              await vi.waitFor(() =>
+                expect(session.currentAgent === target).toBe(true),
+              );
+            }
+
+            const update = transport.events.find(
+              (event) => event.type === 'session.update',
+            );
+            expect(update).toBeDefined();
+            expect(update).toHaveProperty('session.max_output_tokens', 256);
+            if (prompt) {
+              expect(update).toHaveProperty('session.prompt', {
+                id: 'pmpt_target',
+              });
+            }
+            if (inherits) {
+              expect(update).not.toHaveProperty('session.tools');
+            } else {
+              expect(update).toHaveProperty('session.tools', []);
+
+              await session.updateAgent(
+                new RealtimeAgent({
+                  name: 'Prompt successor',
+                  prompt: { promptId: 'pmpt_successor' },
+                  tools: [],
+                }),
+              );
+              const successorUpdate = transport.events
+                .filter((event) => event.type === 'session.update')
+                .at(-1);
+              expect(successorUpdate).toHaveProperty(
+                'session.prompt.id',
+                'pmpt_successor',
+              );
+              expect(successorUpdate).not.toHaveProperty('session.tools');
+              expect(successorUpdate).toHaveProperty(
+                'session.max_output_tokens',
+                256,
+              );
+
+              await session.updateAgent(source);
+              const restoredUpdate = transport.events
+                .filter((event) => event.type === 'session.update')
+                .at(-1);
+              expect(restoredUpdate).toHaveProperty(
+                'session.tools',
+                expect.arrayContaining([
+                  expect.objectContaining({
+                    type: 'mcp',
+                    server_label: 'example',
+                  }),
+                ]),
+              );
+            }
+          } finally {
+            session.close();
+          }
+        },
+      );
+    },
+  );
+
   it('whitelists function tools in session payload', () => {
     const base = new TestBase();
     const payload = (base as any)._getMergedSessionConfig({
       instructions: 'hi',
-      model: 'gpt-realtime',
+      model: 'gpt-realtime-1.5',
       tools: [
         {
           type: 'function',
@@ -156,7 +600,7 @@ describe('OpenAIRealtimeBase helpers', () => {
     const base = new TestBase();
     const payload = (base as any)._getMergedSessionConfig({
       instructions: 'hi',
-      model: 'gpt-realtime',
+      model: 'gpt-realtime-1.5',
       tools: [
         {
           type: 'mcp',
@@ -184,6 +628,60 @@ describe('OpenAIRealtimeBase helpers', () => {
         headers: { Authorization: 'Bearer t' },
         allowed_tools: ['a'],
         require_approval: 'always',
+      },
+    ]);
+  });
+
+  it('omits mcp require_approval when realtime config leaves it undefined', () => {
+    const base = new TestBase();
+    const payload = (base as any)._getMergedSessionConfig({
+      instructions: 'hi',
+      model: 'gpt-realtime-1.5',
+      tools: [
+        {
+          type: 'mcp',
+          server_label: 'deepwiki',
+          server_url: 'https://mcp.deepwiki.com/sse',
+        },
+      ],
+    });
+
+    expect(payload.tools).toEqual([
+      {
+        type: 'mcp',
+        server_label: 'deepwiki',
+        server_url: 'https://mcp.deepwiki.com/sse',
+      },
+    ]);
+  });
+
+  it('preserves mcp require_approval read_only filters in realtime config', () => {
+    const base = new TestBase();
+    const payload = (base as any)._getMergedSessionConfig({
+      instructions: 'hi',
+      model: 'gpt-realtime-1.5',
+      tools: [
+        {
+          type: 'mcp',
+          server_label: 'deepwiki',
+          server_url: 'https://mcp.deepwiki.com/sse',
+          require_approval: {
+            always: { read_only: false },
+            never: { tool_names: ['search'], read_only: true },
+          },
+        },
+      ],
+    });
+
+    expect(payload.tools).toEqual([
+      {
+        type: 'mcp',
+        server_label: 'deepwiki',
+        server_url: 'https://mcp.deepwiki.com/sse',
+        require_approval: {
+          always: { read_only: false },
+          never: { tool_names: ['search'], read_only: true },
+        },
       },
     ]);
   });
@@ -216,6 +714,81 @@ describe('OpenAIRealtimeBase helpers', () => {
 
     expect(logger.error).toHaveBeenCalled();
   });
+
+  it.each([true, false])(
+    'applies tool-data logging policy to malformed function call items (%s)',
+    (redactToolData) => {
+      const secret = 'SECRET_REALTIME_TOOL_VALUE_123';
+      vi.spyOn(logger, 'dontLogToolData', 'get').mockReturnValue(
+        redactToolData,
+      );
+      const base = new TestBase();
+      const toolCall = {
+        type: 'function_call',
+        id: '1',
+        callId: 'c1',
+        name: 'tool',
+        arguments: 123,
+        secret,
+      } as any;
+
+      base.sendFunctionCallOutput(toolCall, secret, false);
+
+      if (redactToolData) {
+        expect(logger.error).toHaveBeenCalledWith(
+          'Error parsing tool call item',
+          'object',
+        );
+        expect(
+          JSON.stringify(vi.mocked(logger.error).mock.calls),
+        ).not.toContain(secret);
+      } else {
+        expect(logger.error).toHaveBeenCalledWith(
+          'Error parsing tool call item',
+          expect.any(Error),
+          toolCall,
+        );
+      }
+    },
+  );
+
+  it.each([true, false])(
+    'applies model-data logging policy to invalid response events (%s)',
+    (redactModelData) => {
+      const secret = 'SECRET_REALTIME_MODEL_VALUE_123';
+      vi.spyOn(logger, 'dontLogModelData', 'get').mockReturnValue(
+        redactModelData,
+      );
+      vi.spyOn(responseDoneEventSchema, 'safeParse').mockReturnValueOnce({
+        success: false,
+        error: new Error(secret),
+      } as any);
+      const base = new TestBase();
+
+      (base as any)._onMessage({
+        data: JSON.stringify({
+          type: 'response.done',
+          event_id: 'response-invalid',
+          response: { status: 'completed' },
+        }),
+      });
+
+      if (redactModelData) {
+        expect(logger.error).toHaveBeenCalledWith(
+          'Error parsing response done event',
+          'object',
+        );
+        expect(
+          JSON.stringify(vi.mocked(logger.error).mock.calls),
+        ).not.toContain(secret);
+      } else {
+        expect(logger.error).toHaveBeenCalledWith(
+          'Error parsing response done event',
+          expect.any(Error),
+        );
+      }
+    },
+  );
 
   it('sendAudio optionally commits', () => {
     const base = new TestBase();
@@ -252,10 +825,13 @@ describe('OpenAIRealtimeBase helpers', () => {
 
     expect(base.events[0]).toEqual({
       type: 'conversation.item.delete',
+      // Carried so a delete that ends in an error can be matched back to it.
+      event_id: expect.stringMatching(/^agents_delete_\d+$/),
       item_id: '1',
     });
     expect(base.events[1]).toEqual({
       type: 'conversation.item.create',
+      event_id: expect.stringMatching(/^agents_create_\d+$/),
       item: {
         id: '2',
         role: 'user',
@@ -287,6 +863,369 @@ describe('OpenAIRealtimeBase helpers', () => {
     expect(base.events).toHaveLength(0);
   });
 
+  describe('resetHistory item placement', () => {
+    // `conversation.item.create` appends when `previous_item_id` is omitted, so
+    // a corrected or inserted item has to name the item it follows or it lands
+    // behind everything after it.
+    const message = (itemId: string, text: string) =>
+      ({
+        itemId,
+        type: 'message',
+        role: 'user',
+        status: 'completed',
+        content: [{ type: 'input_text', text }],
+      }) as any;
+
+    const functionCall = (itemId: string) =>
+      ({
+        itemId,
+        type: 'function_call',
+        name: 'f',
+        callId: itemId,
+        arguments: '{}',
+        status: 'completed',
+      }) as any;
+
+    function creates(oldHistory: any[], newHistory: any[]) {
+      const base = new TestBase();
+      base.resetHistory(oldHistory, newHistory);
+      return base.events
+        .filter((event: any) => event.type === 'conversation.item.create')
+        .map((event: any) =>
+          'previous_item_id' in event
+            ? `${event.item.id} after ${event.previous_item_id}`
+            : `${event.item.id} appended`,
+        );
+    }
+
+    it('anchors a corrected item to the one before it', () => {
+      expect(
+        creates(
+          [message('a', '1'), message('b', '2'), message('c', '3')],
+          [message('a', '1'), message('b', 'edited'), message('c', '3')],
+        ),
+      ).toEqual(['b after a']);
+    });
+
+    it('anchors an inserted item to the one before it', () => {
+      expect(
+        creates(
+          [message('a', '1'), message('c', '3')],
+          [message('a', '1'), message('b', '2'), message('c', '3')],
+        ),
+      ).toEqual(['b after a']);
+    });
+
+    it('chains consecutive corrections in history order', () => {
+      expect(
+        creates(
+          [
+            message('a', '1'),
+            message('b', '2'),
+            message('c', '3'),
+            message('d', '4'),
+          ],
+          [
+            message('a', '1'),
+            message('b', 'B'),
+            message('c', 'C'),
+            message('d', '4'),
+          ],
+        ),
+      ).toEqual(['b after a', 'c after b']);
+    });
+
+    it('places an item with nothing before it at the beginning', () => {
+      expect(
+        creates(
+          [message('a', '1'), message('b', '2')],
+          [message('a', 'edited'), message('b', '2')],
+        ),
+      ).toEqual(['a after root']);
+    });
+
+    it('does not anchor to a function call it could not create', () => {
+      expect(
+        creates(
+          [message('a', '1'), message('d', '4')],
+          [
+            message('a', '1'),
+            functionCall('f'),
+            message('c', '3'),
+            message('d', '4'),
+          ],
+        ),
+      ).toEqual(['c after a']);
+    });
+
+    it('anchors to a function call that is already in the conversation', () => {
+      expect(
+        creates(
+          [message('a', '1'), functionCall('f'), message('d', '4')],
+          [
+            message('a', '1'),
+            functionCall('f'),
+            message('c', '3'),
+            message('d', '4'),
+          ],
+        ),
+      ).toEqual(['c after f']);
+    });
+
+    it('does not anchor to a removed item', () => {
+      expect(
+        creates(
+          [message('a', '1'), message('b', '2'), message('d', '4')],
+          [message('a', '1'), message('c', '3'), message('d', '4')],
+        ),
+      ).toEqual(['c after a']);
+    });
+
+    // An anchor is only needed to sit in front of something the server keeps.
+    // Past the last of those, the plain append these always had is both correct
+    // and the only safe thing: the item a trailing create would name may be one
+    // the server has already dropped for a delete it has not acknowledged yet.
+    it('appends a trailing create without an anchor', () => {
+      expect(
+        creates(
+          [message('a', '1'), message('b', '2')],
+          [message('a', '1'), message('b', '2'), message('c', '3')],
+        ),
+      ).toEqual(['c appended']);
+    });
+
+    it('appends consecutive trailing creates in order', () => {
+      expect(
+        creates(
+          [message('a', '1')],
+          [message('a', '1'), message('b', '2'), message('c', '3')],
+        ),
+      ).toEqual(['b appended', 'c appended']);
+    });
+
+    it('appends a create that follows an unacknowledged deletion', () => {
+      // Local history still lists `b` because the deletion has not come back
+      // yet. Anchoring `c` to it would name an item the server has dropped.
+      expect(
+        creates(
+          [message('a', '1'), message('b', '2')],
+          [message('a', '1'), message('b', '2'), message('c', '3')],
+        ),
+      ).toEqual(['c appended']);
+    });
+
+    it('does not anchor a middle insert to an item awaiting deletion', () => {
+      // The delete for `b` went out on an earlier call and has not come back,
+      // so local history still lists it. Anchoring `x` to `b` names an item the
+      // conversation has already dropped and the create is refused.
+      const base = new TestBase();
+      base.resetHistory(
+        [message('a', '1'), message('b', '2'), message('c', '3')],
+        [message('a', '1'), message('c', '3')],
+      );
+      base.events.length = 0;
+      base.resetHistory(
+        [message('a', '1'), message('b', '2'), message('c', '3')],
+        [
+          message('a', '1'),
+          message('b', '2'),
+          message('x', 'X'),
+          message('c', '3'),
+        ],
+      );
+      expect(
+        base.events
+          .filter((event: any) => event.type === 'conversation.item.create')
+          .map((event: any) =>
+            'previous_item_id' in event
+              ? `${event.item.id} after ${event.previous_item_id}`
+              : `${event.item.id} appended`,
+          ),
+      ).toEqual(['x after a']);
+    });
+
+    it('anchors on an item awaiting deletion again once the server confirms it', () => {
+      const base = new TestBase();
+      base.resetHistory([message('a', '1')], [message('a', '1')]);
+      base.events.length = 0;
+      // A delete that was acknowledged leaves nothing in flight, so the item is
+      // gone from history and cannot be an anchor for the opposite reason.
+      base.resetHistory(
+        [message('a', '1'), message('b', '2'), message('c', '3')],
+        [message('a', '1'), message('c', '3')],
+      );
+      (base as any)._onMessage({
+        data: JSON.stringify({
+          type: 'conversation.item.deleted',
+          event_id: 'evt_deleted_b',
+          item_id: 'b',
+        }),
+      });
+      base.events.length = 0;
+      base.resetHistory(
+        [message('a', '1'), message('c', '3')],
+        [message('a', '1'), message('x', 'X'), message('c', '3')],
+      );
+      expect(
+        base.events
+          .filter((event: any) => event.type === 'conversation.item.create')
+          .map(
+            (event: any) => `${event.item.id} after ${event.previous_item_id}`,
+          ),
+      ).toEqual(['x after a']);
+    });
+
+    it('keeps an item excluded until every outstanding delete is acknowledged', () => {
+      // Correcting `b` removes and re-adds it; removing it afterwards queues a
+      // second delete. One acknowledgement must not make the id an anchor again
+      // while the other delete is still on its way.
+      const base = new TestBase();
+      let acks = 0;
+      const ack = (itemId: string) =>
+        (base as any)._onMessage({
+          data: JSON.stringify({
+            type: 'conversation.item.deleted',
+            event_id: `evt_deleted_${(acks += 1)}`,
+            item_id: itemId,
+          }),
+        });
+
+      base.resetHistory(
+        [message('a', '1'), message('b', '2'), message('c', '3')],
+        [message('a', '1'), message('b', 'corrected'), message('c', '3')],
+      );
+      base.resetHistory(
+        [message('a', '1'), message('b', 'corrected'), message('c', '3')],
+        [message('a', '1'), message('c', '3')],
+      );
+      ack('b');
+      base.events.length = 0;
+
+      base.resetHistory(
+        [message('a', '1'), message('b', 'corrected'), message('c', '3')],
+        [
+          message('a', '1'),
+          message('b', 'corrected'),
+          message('x', 'X'),
+          message('c', '3'),
+        ],
+      );
+      expect(
+        base.events
+          .filter((event: any) => event.type === 'conversation.item.create')
+          .map((event: any) =>
+            'previous_item_id' in event
+              ? `${event.item.id} after ${event.previous_item_id}`
+              : `${event.item.id} appended`,
+          ),
+      ).toEqual(['x after a']);
+    });
+
+    it('releases a delete that failed instead of being acknowledged', () => {
+      // Deleting an item the conversation has already dropped comes back as an
+      // error naming the request, not as conversation.item.deleted. Without
+      // that reply releasing the count, the id stays excluded as an anchor for
+      // the rest of the connection.
+      const base = new TestBase();
+      const errors: unknown[] = [];
+      base.on('error', (event) => errors.push(event));
+      const deleteIds = () =>
+        base.events
+          .filter((event: any) => event.type === 'conversation.item.delete')
+          .map((event: any) => event.event_id);
+
+      base.resetHistory(
+        [message('a', '1'), message('b', '2'), message('c', '3')],
+        [message('a', '1'), message('b', 'corrected'), message('c', '3')],
+      );
+      base.resetHistory(
+        [message('a', '1'), message('b', 'corrected'), message('c', '3')],
+        [message('a', '1'), message('c', '3')],
+      );
+      const [firstDelete, secondDelete] = deleteIds();
+      expect(firstDelete).toBeDefined();
+      expect(secondDelete).toBeDefined();
+
+      (base as any)._onMessage({
+        data: JSON.stringify({
+          type: 'conversation.item.deleted',
+          event_id: 'evt_deleted_b',
+          item_id: 'b',
+        }),
+      });
+      (base as any)._onMessage({
+        data: JSON.stringify({
+          type: 'error',
+          event_id: 'evt_error',
+          error: {
+            type: 'invalid_request_error',
+            code: 'item_not_found',
+            event_id: secondDelete,
+          },
+        }),
+      });
+      expect(errors).toHaveLength(1);
+      base.events.length = 0;
+
+      // `b` is restored, so it is a legitimate anchor again.
+      base.resetHistory(
+        [message('a', '1'), message('b', '2'), message('c', '3')],
+        [
+          message('a', '1'),
+          message('b', '2'),
+          message('x', 'X'),
+          message('c', '3'),
+        ],
+      );
+      expect(
+        base.events
+          .filter((event: any) => event.type === 'conversation.item.create')
+          .map(
+            (event: any) => `${event.item.id} after ${event.previous_item_id}`,
+          ),
+      ).toEqual(['x after b']);
+    });
+
+    it('forgets outstanding deletes when the connection ends', () => {
+      // The acknowledgement never arrives because the connection drops. The id
+      // belongs to that connection: carrying it into the next one would
+      // suppress an anchor the restored history legitimately has.
+      const base = new TestBase();
+      base.resetHistory(
+        [message('a', '1'), message('b', '2'), message('c', '3')],
+        [message('a', '1'), message('c', '3')],
+      );
+      (base as any)._onClose();
+      base.events.length = 0;
+
+      base.resetHistory(
+        [message('a', '1'), message('b', '2'), message('c', '3')],
+        [
+          message('a', '1'),
+          message('b', '2'),
+          message('x', 'X'),
+          message('c', '3'),
+        ],
+      );
+      expect(
+        base.events
+          .filter((event: any) => event.type === 'conversation.item.create')
+          .map(
+            (event: any) => `${event.item.id} after ${event.previous_item_id}`,
+          ),
+      ).toEqual(['x after b']);
+    });
+
+    it('still anchors when a surviving item has to stay behind the create', () => {
+      expect(
+        creates(
+          [message('a', '1'), message('c', '3')],
+          [message('a', '1'), message('b', '2'), message('c', '3')],
+        ),
+      ).toEqual(['b after a']);
+    });
+  });
+
   it('sendMcpResponse emits approval response items', () => {
     const base = new TestBase();
     base.sendMcpResponse(
@@ -308,6 +1247,33 @@ describe('OpenAIRealtimeBase helpers', () => {
         type: 'mcp_approval_response',
         approval_request_id: 'mcp1',
         approve: true,
+      },
+    });
+  });
+
+  it('sendMcpResponse includes rejection reasons when provided', () => {
+    const base = new TestBase();
+    base.sendMcpResponse(
+      {
+        itemId: 'mcp2',
+        type: 'mcp_approval_request',
+        serverLabel: 'srv',
+        name: 'tool',
+        arguments: { foo: 'bar' },
+        approved: null,
+      },
+      false,
+      'Denied by policy',
+    );
+
+    expect(base.events[0]).toEqual({
+      type: 'conversation.item.create',
+      previous_item_id: 'mcp2',
+      item: {
+        type: 'mcp_approval_response',
+        approval_request_id: 'mcp2',
+        approve: false,
+        reason: 'Denied by policy',
       },
     });
   });
@@ -425,6 +1391,329 @@ describe('OpenAIRealtimeBase helpers', () => {
     expect(approvals[0]?.serverLabel).toBe('s1');
   });
 
+  it('settles malformed MCP approvals without an error listener and preserves subsequent approvals', async () => {
+    const transport = new TestBase();
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'a' }), {
+      transport,
+    });
+    const approvals: any[] = [];
+    session.on('tool_approval_requested', (_context, _agent, request) => {
+      approvals.push(request.approvalItem);
+    });
+    await session.connect({ apiKey: 'synthetic' });
+    const receive = (id: string, args: string) =>
+      (transport as any)._onMessage({
+        data: JSON.stringify({
+          type: 'conversation.item.done',
+          event_id: `event-${id}`,
+          item: {
+            id,
+            type: 'mcp_approval_request',
+            server_label: 'synthetic-server',
+            name: 'synthetic-tool',
+            arguments: args,
+            approved: null,
+          },
+        }),
+      });
+
+    receive('malformed', '{');
+    expect(transport.events).toContainEqual({
+      type: 'conversation.item.create',
+      previous_item_id: 'malformed',
+      item: {
+        type: 'mcp_approval_response',
+        approval_request_id: 'malformed',
+        approve: false,
+        reason: 'Invalid MCP approval arguments.',
+      },
+    });
+    expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+      'Invalid MCP approval arguments.',
+    );
+    expect(approvals).toHaveLength(0);
+
+    receive('valid-next', '{"city":"Example"}');
+    expect(approvals).toHaveLength(1);
+    await session.approve(approvals[0]);
+    expect(transport.events).toContainEqual({
+      type: 'conversation.item.create',
+      previous_item_id: 'valid-next',
+      item: {
+        type: 'mcp_approval_response',
+        approval_request_id: 'valid-next',
+        approve: true,
+      },
+    });
+    expect(
+      transport.events.filter(
+        (event) => event.type === 'conversation.item.create',
+      ),
+    ).toHaveLength(2);
+    session.close();
+  });
+
+  it('rejects malformed MCP approval arguments and preserves subsequent approvals', () => {
+    const base = new TestBase();
+    const updates = vi.fn();
+    const approvals = vi.fn();
+    const rawEvents = vi.fn();
+    base.on('item_update', updates);
+    base.on('mcp_approval_request', approvals);
+    base.on('*', rawEvents);
+
+    const receive = (id: string, args: string | undefined) =>
+      (base as any)._onMessage({
+        data: JSON.stringify({
+          type: 'conversation.item.done',
+          event_id: `event-${id}`,
+          item: {
+            id,
+            type: 'mcp_approval_request',
+            server_label: 'synthetic-server',
+            name: 'synthetic-tool',
+            arguments: args,
+            approved: null,
+          },
+        }),
+      });
+
+    expect(() => receive('malformed', '{')).not.toThrow();
+    expect(updates).not.toHaveBeenCalled();
+    expect(approvals).not.toHaveBeenCalled();
+    expect(rawEvents).toHaveBeenCalledTimes(1);
+
+    // Valid JSON that is not an argument object remains rejected by the schema.
+    receive('non-object', 'null');
+    expect(updates).not.toHaveBeenCalled();
+    expect(approvals).not.toHaveBeenCalled();
+
+    receive('valid', '{"city":"Example"}');
+    receive('empty', '');
+    receive('omitted', undefined);
+    const expected = [
+      { itemId: 'valid', arguments: { city: 'Example' } },
+      { itemId: 'empty', arguments: {} },
+      { itemId: 'omitted', arguments: {} },
+    ].map((item) => ({
+      ...item,
+      type: 'mcp_approval_request',
+      serverLabel: 'synthetic-server',
+      name: 'synthetic-tool',
+      approved: null,
+    }));
+    expect(approvals.mock.calls.map(([item]) => item)).toEqual(expected);
+    expect(updates.mock.calls.map(([item]) => item)).toEqual(expected);
+    expect(rawEvents).toHaveBeenCalledTimes(5);
+  });
+
+  it('reaches session history when the server omits status', async () => {
+    const { RealtimeSession } = await import('../src/realtimeSession');
+    const { RealtimeAgent } = await import('../src/realtimeAgent');
+
+    const transport = new TestBase();
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'a' }), {
+      transport,
+    });
+    await session.connect({ apiKey: 'test' });
+    const historyEvents: any[][] = [];
+    session.on('history_updated', (history) =>
+      historyEvents.push([...history]),
+    );
+
+    (transport as any)._onMessage({
+      data: JSON.stringify({
+        type: 'conversation.item.added',
+        event_id: 'e1',
+        item: {
+          id: 'u1',
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: 'hello' }],
+        },
+        previous_item_id: null,
+      }),
+    });
+
+    expect(session.history.map((item) => item.itemId)).toEqual(['u1']);
+    expect(session.history[0]).toMatchObject({ status: 'in_progress' });
+    expect(historyEvents.at(-1)?.map((item) => item.itemId)).toEqual(['u1']);
+  });
+
+  it('retains input audio without a transcript in session history', async () => {
+    const transport = new TestBase();
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'a' }), {
+      transport,
+    });
+    await session.connect({ apiKey: 'test' });
+    (transport as any)._onMessage({
+      data: JSON.stringify({
+        type: 'conversation.item.added',
+        event_id: 'audio_contract',
+        previous_item_id: null,
+        item: {
+          id: 'audio1',
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_audio' }],
+        },
+      }),
+    });
+    expect(session.history).toMatchObject([
+      {
+        itemId: 'audio1',
+        role: 'user',
+        content: [{ type: 'input_audio', transcript: null }],
+      },
+    ]);
+  });
+
+  it('preserves SDK image content through session history and replay', async () => {
+    const transport = new TestBase();
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'a' }), {
+      transport,
+    });
+    await session.connect({ apiKey: 'test' });
+    const content = [
+      {
+        type: 'input_image' as const,
+        image_url: 'data:image/png;base64,abc',
+        detail: 'high' as const,
+      },
+    ];
+    const event = {
+      type: 'conversation.item.added',
+      event_id: 'image_event',
+      previous_item_id: null,
+      item: { id: 'image1', type: 'message', role: 'user', content },
+    } satisfies OpenAI.Realtime.ConversationItemAdded;
+    (transport as any)._onMessage({ data: JSON.stringify(event) });
+    expect(session.history).toMatchObject([{ itemId: 'image1', content }]);
+    transport.resetHistory([], session.history);
+    expect(transport.events.at(-1)).toMatchObject({
+      type: 'conversation.item.create',
+      item: { id: 'image1', content },
+    });
+    session.close();
+  });
+
+  it('preserves optional and nullable SDK MCP descriptions in discovery', async () => {
+    const transport = new TestBase();
+    const session = new RealtimeSession(
+      new RealtimeAgent({
+        name: 'a',
+        tools: [
+          hostedMcpTool({
+            serverLabel: 'server',
+            serverUrl: 'https://example.invalid/mcp',
+          }),
+        ],
+      }),
+      { transport },
+    );
+    await session.connect({ apiKey: 'test' });
+    const tools = [
+      { name: 'no_description', input_schema: {} },
+      {
+        name: 'null_description',
+        description: null,
+        input_schema: {},
+        annotations: { future: true },
+      },
+    ] satisfies OpenAI.Realtime.RealtimeMcpListTools.Tool[];
+    const event = {
+      type: 'conversation.item.done',
+      event_id: 'mcp_event',
+      item: { type: 'mcp_list_tools', server_label: 'server', tools },
+    } satisfies OpenAI.Realtime.ConversationItemDone;
+    (transport as any)._onMessage({ data: JSON.stringify(event) });
+    expect(session.availableMcpTools).toEqual(tools);
+    session.close();
+  });
+
+  it.each([
+    {
+      type: 'message',
+      id: 'bad',
+      role: 'user',
+      content: [{ type: 'future_content' }],
+    },
+    {
+      type: 'function_call',
+      id: 'bad',
+      status: 'completed',
+      name: 'run',
+      arguments: {},
+      call_id: 'call',
+    },
+    {
+      type: 'function_call',
+      id: 'bad',
+      status: 'completed',
+      name: 'run',
+      arguments: '{}',
+      call_id: 1,
+    },
+  ])(
+    'retains unsupported items as provider events without local actions: $type',
+    (item) => {
+      const base = new TestBase();
+      const raw = vi.fn();
+      const update = vi.fn();
+      const execute = vi.fn();
+      base.on('*', raw);
+      base.on('item_update', update);
+      base.on('function_call', execute);
+      const payload = {
+        type: 'response.output_item.done',
+        response_id: 'r',
+        item,
+      };
+      expect(() =>
+        (base as any)._onMessage({ data: JSON.stringify(payload) }),
+      ).not.toThrow();
+      expect(raw).toHaveBeenCalledWith(payload);
+      expect(update).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+    },
+  );
+
+  it('normalizes missing statuses and preserves explicit statuses', () => {
+    const base = new TestBase();
+    const updates: any[] = [];
+    base.on('item_update', (item) => updates.push(item));
+
+    const send = (type: string, id: string, status?: string) =>
+      (base as any)._onMessage({
+        data: JSON.stringify({
+          type,
+          event_id: `e_${id}`,
+          item: {
+            id,
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'hi' }],
+            ...(status ? { status } : {}),
+          },
+          previous_item_id: null,
+        }),
+      });
+
+    send('conversation.item.added', 'a1');
+    send('conversation.item.done', 'd1');
+    send('conversation.item.retrieved', 'r1');
+    send('conversation.item.done', 'p1', 'in_progress');
+    send('conversation.item.done', 'i1', 'incomplete');
+
+    expect(updates.map((update) => [update.itemId, update.status])).toEqual([
+      ['a1', 'in_progress'],
+      ['d1', 'completed'],
+      ['r1', 'completed'],
+      ['p1', 'in_progress'],
+      ['i1', 'incomplete'],
+    ]);
+  });
+
   it('emits function_call and mcp call updates on output items', () => {
     const base = new TestBase();
     const funcs: any[] = [];
@@ -467,7 +1756,91 @@ describe('OpenAIRealtimeBase helpers', () => {
     });
 
     expect(funcs[0]?.name).toBe('calc');
+    expect(funcs[0]?.responseId).toBe('r3');
     expect(updates.find((u) => (u as any).itemId === 'mcp1')).toBeTruthy();
+  });
+
+  it('preserves GA output_audio content on output item messages', () => {
+    const base = new TestBase();
+    const updates: any[] = [];
+    base.on('item_update', (i) => updates.push(i));
+
+    (base as any)._onMessage({
+      data: JSON.stringify({
+        type: 'response.output_item.added',
+        event_id: 'o3',
+        response_id: 'r5',
+        output_index: 0,
+        item: {
+          id: 'audio1',
+          type: 'message',
+          role: 'assistant',
+          content: [
+            {
+              type: 'output_audio',
+              audio: 'base64data',
+              transcript: 'hi',
+            },
+          ],
+        },
+      }),
+    });
+
+    expect(updates[0]).toMatchObject({
+      itemId: 'audio1',
+      type: 'message',
+      role: 'assistant',
+      status: 'in_progress',
+      content: [
+        {
+          type: 'output_audio',
+          audio: 'base64data',
+          transcript: 'hi',
+        },
+      ],
+    });
+  });
+
+  it('normalizes legacy audio content on output item messages', () => {
+    const base = new TestBase();
+    const updates: any[] = [];
+    base.on('item_update', (i) => updates.push(i));
+
+    (base as any)._onMessage({
+      data: JSON.stringify({
+        type: 'response.output_item.done',
+        event_id: 'o4',
+        response_id: 'r6',
+        output_index: 0,
+        item: {
+          id: 'audio2',
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          content: [
+            {
+              type: 'audio',
+              audio: 'legacydata',
+              transcript: 'hello',
+            },
+          ],
+        },
+      }),
+    });
+
+    expect(updates[0]).toMatchObject({
+      itemId: 'audio2',
+      type: 'message',
+      role: 'assistant',
+      status: 'completed',
+      content: [
+        {
+          type: 'output_audio',
+          audio: 'legacydata',
+          transcript: 'hello',
+        },
+      ],
+    });
   });
 
   it('retrieves MCP tool call items on in-progress signals', () => {
@@ -519,6 +1892,31 @@ describe('OpenAIRealtimeBase helpers', () => {
     });
   });
 
+  it('emits output text delta events', () => {
+    const base = new TestBase();
+    const deltas: any[] = [];
+    base.on('output_text_delta', (delta) => deltas.push(delta));
+
+    (base as any)._onMessage({
+      data: JSON.stringify({
+        type: 'response.output_text.delta',
+        event_id: 'd1',
+        item_id: 'item1',
+        content_index: 0,
+        delta: 'hi',
+        output_index: 0,
+        response_id: 'r1',
+      }),
+    });
+
+    expect(deltas[0]).toMatchObject({
+      type: 'output_text_delta',
+      delta: 'hi',
+      itemId: 'item1',
+      responseId: 'r1',
+    });
+  });
+
   it('emits mcp_tools_listed for completed list tools items', () => {
     const base = new TestBase();
     const listed: any[] = [];
@@ -542,6 +1940,51 @@ describe('OpenAIRealtimeBase helpers', () => {
       tools: [{ name: 'tool', description: 'desc' }],
     });
   });
+
+  it.each([true, false])(
+    'applies tool-data logging policy when MCP tool events fail (%s)',
+    (redactToolData) => {
+      const secret = 'SECRET_MCP_EVENT_VALUE_123';
+      vi.spyOn(logger, 'dontLogToolData', 'get').mockReturnValue(
+        redactToolData,
+      );
+      const base = new TestBase();
+      base.on('mcp_tools_listed', () => {
+        throw new Error(secret);
+      });
+
+      (base as any)._onMessage({
+        data: JSON.stringify({
+          type: 'conversation.item.done',
+          event_id: 'mcp-secret-event',
+          item: {
+            id: 'tools1',
+            type: 'mcp_list_tools',
+            server_label: 'srv',
+            tools: [{ name: 'tool', description: secret }],
+          },
+        }),
+      });
+
+      if (redactToolData) {
+        expect(logger.error).toHaveBeenCalledWith(
+          'Error emitting mcp_tools_listed',
+          'object',
+        );
+        expect(
+          JSON.stringify(vi.mocked(logger.error).mock.calls),
+        ).not.toContain(secret);
+      } else {
+        expect(logger.error).toHaveBeenCalledWith(
+          'Error emitting mcp_tools_listed',
+          expect.any(Error),
+          expect.objectContaining({
+            tools: [{ name: 'tool', description: secret }],
+          }),
+        );
+      }
+    },
+  );
 
   it('emits error events when server reports errors', () => {
     const base = new TestBase();

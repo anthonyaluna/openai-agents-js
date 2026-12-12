@@ -1,19 +1,26 @@
 import {
   Agent,
+  RunContext,
   run,
   MCPServerStdio,
   getAllMcpTools,
   withTrace,
 } from '@openai/agents';
+import { createRequire } from 'node:module';
 import * as path from 'node:path';
 
 async function main() {
-  const samplesDir = path.join(__dirname, 'sample_files');
+  const require = createRequire(import.meta.url);
+  const samplesDir = path.join(import.meta.dirname, 'sample_files');
 
   // Create multiple MCP servers to demonstrate getAllMcpTools
   const filesystemServer = new MCPServerStdio({
     name: 'Filesystem Server',
-    fullCommand: `npx -y @modelcontextprotocol/server-filesystem ${samplesDir}`,
+    command: process.execPath,
+    args: [
+      require.resolve('@modelcontextprotocol/server-filesystem/dist/index.js'),
+      samplesDir,
+    ],
   });
 
   // Note: This example shows how to use multiple servers
@@ -77,18 +84,21 @@ async function main() {
         '\n=== Demonstrating tool filtering with getAllMcpTools ===\n',
       );
 
-      // Add tool filter to one of the servers
+      // Add tool filter to one of the servers.
+      // getAllMcpTools applies filters when it has the same runtime context the agent would use.
       filesystemServer.toolFilter = {
         allowedToolNames: ['read_file'], // Only allow read_file tool
       };
+      const filterContext = new RunContext({});
+      const filterAgent = new Agent({
+        name: 'MCP Tool Filter Inspector',
+      });
 
-      // Note: For callable filters to work, you need to pass runContext and agent
-      // This is typically done internally when the agent runs
       const filteredTools = await getAllMcpTools({
         mcpServers: servers,
         convertSchemasToStrict: false,
-        // runContext and agent would normally be provided by the agent runtime
-        // For demo purposes, we're showing the structure
+        runContext: filterContext,
+        agent: filterAgent,
       });
 
       console.log(`After filtering, found ${filteredTools.length} tools:`);

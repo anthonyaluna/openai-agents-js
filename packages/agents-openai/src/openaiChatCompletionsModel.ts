@@ -1,16 +1,25 @@
+import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
+  ModelBehaviorError,
+  NoopSpan,
   Usage,
+  UserError,
   withGenerationSpan,
   resetCurrentSpan,
   createGenerationSpan,
   setCurrentSpan,
 } from '@openai/agents-core';
 import type {
+  GenerationSpanData,
+  ModelRetryAdvice,
+  ModelRetryAdviceRequest,
   ModelRequest,
   ModelResponse,
   ResponseStreamEvent,
   SerializedOutputType,
+  Span,
+  UsageInput,
 } from '@openai/agents-core';
 import OpenAI from 'openai';
 import type { Stream } from 'openai/streaming';
@@ -22,18 +31,104 @@ import type {
   ResponseFormatJSONSchema,
   ResponseFormatJSONObject,
 } from 'openai/resources/shared';
-import { Span } from '@openai/agents-core/dist/tracing/spans';
-import { GenerationSpanData } from '@openai/agents-core/dist/tracing/spans';
 import { convertChatCompletionsStreamToResponses } from './openaiChatCompletionsStreaming';
 import {
-  convertToolChoice,
+  getCompatibleToolChoice,
   toolToOpenAI,
   convertHandoffTool,
   itemsToMessages,
 } from './openaiChatCompletionsConverter';
-import { protocol } from '@openai/agents-core';
 
-export const FAKE_ID = 'FAKE_ID';
+import { protocol } from '@openai/agents-core';
+import { getOpenAIRetryAdvice } from './retryAdvice';
+import { normalizePromptCacheRetention } from './utils/modelSettings';
+import type { OpenAIClient } from './openaiClient';
+import {
+  contentFilterRefusal,
+  redactContentFilterReasons,
+} from './openaiChatCompletionsContentFilter';
+import {
+  reportModelFailureUsage,
+  snapshotRawUsage,
+} from '@openai/agents-core/utils/internal';
+import { FAKE_ID } from './openaiItemIds';
+import {
+  createChatCompletionTruncationError,
+  isTruncatedEmptyChatCompletion,
+  isChatCompletionTruncationError,
+} from './openaiChatCompletionsTruncation';
+
+export { FAKE_ID };
+
+type ModelTracingParent = Parameters<typeof createGenerationSpan>[1];
+
+function getModelTracingParent(request: ModelRequest): ModelTracingParent {
+  return (
+    request as ModelRequest & {
+      _internal?: { tracingParent?: ModelTracingParent };
+    }
+  )._internal?.tracingParent;
+}
+
+const GPT_56_MODEL_PATTERN =
+  /^gpt-5\.6(?:-(?:sol|terra|luna)(?:-\d{4}-\d{2}-\d{2})?)?$/;
+
+type ChatCompletionStreamResult = {
+  stream: Stream<OpenAI.Chat.Completions.ChatCompletionChunk>;
+  requestId?: string;
+};
+
+type ChatCompletionStreamWithRequestId = PromiseLike<
+  Stream<OpenAI.Chat.Completions.ChatCompletionChunk>
+> & {
+  withResponse?: () => Promise<{
+    data: Stream<OpenAI.Chat.Completions.ChatCompletionChunk>;
+    request_id: string | null;
+  }>;
+};
+
+function chatCompletionUsageForTracing(
+  usage: UsageInput,
+  tracing: ModelRequest['tracing'],
+): GenerationSpanData['usage'] {
+  if (tracing !== 'enabled_without_data') {
+    return usage;
+  }
+  // Provider-owned counters may contain text. Filter only the trace copy.
+  const numericValues = (values: object): Record<string, number> =>
+    Object.fromEntries(
+      Object.entries(values).filter(([, value]) => typeof value === 'number'),
+    );
+  return {
+    ...numericValues(usage),
+    input_tokens_details: numericValues(usage.input_tokens_details ?? {}),
+    output_tokens_details: numericValues(usage.output_tokens_details ?? {}),
+  };
+}
+
+function reportChatCompletionFailureUsage(
+  request: ModelRequest,
+  error: ModelBehaviorError,
+  usage: CompletionUsage | undefined,
+  span: Span<GenerationSpanData> | undefined,
+): void {
+  const failureUsage = toResponseUsage(
+    usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  );
+  if (span) {
+    span.spanData.usage = chatCompletionUsageForTracing(
+      failureUsage,
+      request.tracing,
+    );
+  }
+  reportModelFailureUsage(request, error, new Usage(failureUsage));
+}
+
+function normalizeRequestId(requestId: unknown): string | undefined {
+  return typeof requestId === 'string' && requestId.length > 0
+    ? requestId
+    : undefined;
+}
 
 // Some Chat Completions API compatible providers return a reasoning property on the message
 // If that's the case we handle them separately
@@ -55,33 +150,185 @@ function hasReasoningContent(
 /**
  * A model that uses (or is compatible with) OpenAI's Chat Completions API.
  */
+export type OpenAIChatCompletionsModelOptions = {
+  /**
+   * When true, reject Responses-only features that Chat Completions cannot
+   * honor. Defaults to false, which preserves the previous ignore-and-warn
+   * behavior.
+   */
+  strictFeatureValidation?: boolean;
+  /**
+   * Recognize `content_filter:<reason>` finishes from compatible endpoints.
+   * Treat empty filtered turns as refusals even without a message or delta.
+   * Strip suffixes from raw events and provider data and include only known
+   * block codes in synthesized refusals. Defaults to false.
+   */
+  recognizeExtendedContentFilter?: boolean;
+};
+
 export class OpenAIChatCompletionsModel implements Model {
   #client: OpenAI;
   #model: string;
-  constructor(client: OpenAI, model: string) {
-    this.#client = client;
+  #strictFeatureValidation: boolean;
+  #recognizeExtendedContentFilter: boolean;
+  #hasWarnedUnsupportedPrompt = false;
+  #hasWarnedUnsupportedConversationState = false;
+  #hasWarnedUnsupportedReasoningSettings = false;
+
+  constructor(
+    client: OpenAIClient,
+    model: string,
+    options: OpenAIChatCompletionsModelOptions = {},
+  ) {
+    this.#client = client as OpenAI;
     this.#model = model;
+    this.#strictFeatureValidation = options.strictFeatureValidation ?? false;
+    this.#recognizeExtendedContentFilter =
+      options.recognizeExtendedContentFilter === true;
+  }
+
+  getRetryAdvice(args: ModelRetryAdviceRequest): ModelRetryAdvice | undefined {
+    return getOpenAIRetryAdvice(args);
   }
 
   async getResponse(request: ModelRequest): Promise<ModelResponse> {
-    const response = await withGenerationSpan(async (span) => {
-      span.spanData.model = this.#model;
-      span.spanData.model_config = request.modelSettings
-        ? {
-            temperature: request.modelSettings.temperature,
-            top_p: request.modelSettings.topP,
-            frequency_penalty: request.modelSettings.frequencyPenalty,
-            presence_penalty: request.modelSettings.presencePenalty,
-            reasoning_effort: request.modelSettings.reasoning?.effort,
-            verbosity: request.modelSettings.text?.verbosity,
+    this.#handleUnsupportedServerManagedConversationState(request);
+    this.#handleUnsupportedPrompt(request);
+    this.#handleUnsupportedReasoningSettings(request);
+
+    const { response, rawResponse, rawUsage, preservedUsage, requestId } =
+      await withGenerationSpan(
+        async (span) => {
+          span.spanData.model = this.#model;
+          span.spanData.model_config = request.modelSettings
+            ? {
+                temperature: request.modelSettings.temperature,
+                top_p: request.modelSettings.topP,
+                frequency_penalty: request.modelSettings.frequencyPenalty,
+                presence_penalty: request.modelSettings.presencePenalty,
+                reasoning_effort: request.modelSettings.reasoning?.effort,
+                verbosity: request.modelSettings.text?.verbosity,
+              }
+            : { base_url: this.#client.baseURL };
+          const completion = await this.#fetchResponse(
+            request,
+            span,
+            false,
+          ).catch((error: unknown) => {
+            if (request.tracing !== true) {
+              // Provider and conversion errors may echo the submitted schemas.
+              span.setError({ message: 'Error requesting response' });
+            }
+            throw error;
+          });
+          const rawResponse = this.#recognizeExtendedContentFilter
+            ? redactContentFilterReasons(completion)
+            : completion;
+          if (request.outputType === 'text' && !rawResponse.choices?.[0]) {
+            const error = new ModelBehaviorError(
+              'Chat Completions response has no choices.',
+            );
+            Object.defineProperties(error, {
+              unsafeToReplay: { value: true },
+              responseStarted: { value: true },
+            });
+            reportChatCompletionFailureUsage(
+              request,
+              error,
+              rawResponse.usage,
+              span,
+            );
+            throw error;
           }
-        : { base_url: this.#client.baseURL };
-      const response = await this.#fetchResponse(request, span, false);
-      if (span && request.tracing === true) {
-        span.spanData.output = [response];
-      }
-      return response;
-    });
+          const rawUsage =
+            request.modelSettings.preserveRawUsage === true
+              ? snapshotRawUsage(rawResponse.usage)
+              : undefined;
+          const preservedUsage =
+            rawUsage !== undefined
+              ? new Usage(
+                  toResponseUsage(rawUsage as unknown as CompletionUsage),
+                )
+              : undefined;
+          let response = rawResponse;
+          const firstChoice = rawResponse.choices?.[0];
+          const message = firstChoice?.message;
+          const refusal = contentFilterRefusal(
+            completion.choices?.[0]?.finish_reason,
+            this.#recognizeExtendedContentFilter,
+          );
+          if (
+            firstChoice &&
+            refusal &&
+            (message || this.#recognizeExtendedContentFilter) &&
+            !message?.content &&
+            !message?.tool_calls?.length &&
+            !message?.audio &&
+            (!message?.refusal ||
+              (this.#recognizeExtendedContentFilter && message.content === ''))
+          ) {
+            response = {
+              ...rawResponse,
+              choices: [
+                {
+                  ...firstChoice,
+                  message: {
+                    ...(message ?? { role: 'assistant' }),
+                    content: null,
+                    refusal: message?.refusal || refusal,
+                  },
+                },
+                ...rawResponse.choices.slice(1),
+              ],
+            };
+          }
+          if (span && request.tracing === true) {
+            span.spanData.output = [response];
+          }
+          const normalizedMessage = response.choices?.[0]?.message;
+          const hasStrictCustomToolCall = Boolean(
+            this.#strictFeatureValidation &&
+            normalizedMessage?.tool_calls?.some(
+              (toolCall) => toolCall.type === 'custom',
+            ),
+          );
+          if (
+            normalizedMessage &&
+            !hasStrictCustomToolCall &&
+            isTruncatedEmptyChatCompletion({
+              finishReason: response.choices[0]?.finish_reason,
+              hasText:
+                typeof normalizedMessage.content === 'string' &&
+                normalizedMessage.content.length > 0,
+              hasRefusal:
+                typeof normalizedMessage.refusal === 'string' &&
+                normalizedMessage.refusal.length > 0,
+              hasAudio: normalizedMessage.audio != null,
+              hasReasoning: hasReasoningContent(normalizedMessage),
+              hasFunctionCall: Boolean(
+                normalizedMessage.tool_calls?.some(
+                  (toolCall) => toolCall.type === 'function',
+                ),
+              ),
+            })
+          ) {
+            const error = createChatCompletionTruncationError();
+            reportChatCompletionFailureUsage(
+              request,
+              error,
+              response.usage,
+              span,
+            );
+            throw error;
+          }
+          const requestId = normalizeRequestId(
+            (completion as { _request_id?: unknown })._request_id,
+          );
+          return { response, rawResponse, rawUsage, preservedUsage, requestId };
+        },
+        undefined,
+        getModelTracingParent(request),
+      );
 
     const output: protocol.OutputModelItem[] = [];
     if (response.choices && response.choices[0]) {
@@ -174,17 +421,27 @@ export class OpenAIChatCompletionsModel implements Model {
                 ...remainingFunctionData,
               },
             });
+          } else if (tool_call.type === 'custom') {
+            if (this.#strictFeatureValidation) {
+              throw new UserError(
+                'Custom tool calls are not supported by the Chat Completions converter.',
+              );
+            }
           }
         }
       }
     }
     const modelResponse: ModelResponse = {
-      usage: response.usage
-        ? new Usage(toResponseUsage(response.usage))
-        : new Usage(),
+      usage:
+        preservedUsage ??
+        (response.usage
+          ? new Usage(toResponseUsage(response.usage))
+          : new Usage({ requests: 1 })),
       output,
       responseId: response.id,
-      providerData: response,
+      requestId,
+      providerData: rawResponse,
+      ...(rawUsage !== undefined ? { rawUsage } : {}),
     };
 
     return modelResponse;
@@ -193,15 +450,37 @@ export class OpenAIChatCompletionsModel implements Model {
   async *getStreamedResponse(
     request: ModelRequest,
   ): AsyncIterable<ResponseStreamEvent> {
-    const span = request.tracing ? createGenerationSpan() : undefined;
+    this.#handleUnsupportedServerManagedConversationState(request);
+    this.#handleUnsupportedPrompt(request);
+    this.#handleUnsupportedReasoningSettings(request);
+
+    const span = request.tracing
+      ? createGenerationSpan(undefined, getModelTracingParent(request))
+      : undefined;
+    let response: OpenAI.Chat.Completions.ChatCompletion | undefined;
     try {
       if (span) {
+        span.spanData.model = this.#model;
+        span.spanData.model_config = request.modelSettings
+          ? {
+              temperature: request.modelSettings.temperature,
+              top_p: request.modelSettings.topP,
+              frequency_penalty: request.modelSettings.frequencyPenalty,
+              presence_penalty: request.modelSettings.presencePenalty,
+              reasoning_effort: request.modelSettings.reasoning?.effort,
+              verbosity: request.modelSettings.text?.verbosity,
+            }
+          : { base_url: this.#client.baseURL };
         span.start();
         setCurrentSpan(span);
       }
-      const stream = await this.#fetchResponse(request, span, true);
+      const { stream, requestId } = await this.#fetchResponse(
+        request,
+        span,
+        true,
+      );
 
-      const response: OpenAI.Chat.Completions.ChatCompletion = {
+      response = {
         id: FAKE_ID,
         created: Math.floor(Date.now() / 1000),
         model: this.#model,
@@ -216,6 +495,18 @@ export class OpenAIChatCompletionsModel implements Model {
       for await (const event of convertChatCompletionsStreamToResponses(
         response,
         stream,
+        {
+          requireFinishReason: isOfficialOpenAIEndpoint(
+            this.#client.baseURL,
+            'http',
+          ),
+          signal: request.signal,
+          strictFeatureValidation: this.#strictFeatureValidation,
+          recognizeExtendedContentFilter: this.#recognizeExtendedContentFilter,
+          ...(request.modelSettings.preserveRawUsage === true
+            ? { preserveRawUsage: true }
+            : {}),
+        },
       )) {
         if (
           event.type === 'response_done' &&
@@ -237,6 +528,9 @@ export class OpenAIChatCompletionsModel implements Model {
               : event.response.usage.outputTokensDetails,
           };
         }
+        if (event.type === 'response_done' && requestId) {
+          event.response.requestId = requestId;
+        }
         yield event;
       }
 
@@ -244,7 +538,41 @@ export class OpenAIChatCompletionsModel implements Model {
         span.spanData.output = [response];
       }
     } catch (error) {
+      const truncatedResponse =
+        response !== undefined && isChatCompletionTruncationError(error)
+          ? response
+          : undefined;
+      if (truncatedResponse) {
+        reportModelFailureUsage(
+          request,
+          error,
+          new Usage(
+            toResponseUsage(
+              truncatedResponse.usage ?? {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+              },
+            ),
+          ),
+        );
+      }
       if (span) {
+        if (truncatedResponse) {
+          if (request.tracing === true) {
+            span.spanData.output = [truncatedResponse];
+          }
+          span.spanData.usage = chatCompletionUsageForTracing(
+            toResponseUsage(
+              truncatedResponse.usage ?? {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+              },
+            ),
+            request.tracing,
+          );
+        }
         span.setError({
           message: 'Error streaming response',
           data: {
@@ -266,6 +594,92 @@ export class OpenAIChatCompletionsModel implements Model {
     }
   }
 
+  #handleUnsupportedServerManagedConversationState(request: ModelRequest) {
+    const unsupported: string[] = [];
+    if (request.previousResponseId) {
+      unsupported.push('previousResponseId');
+    }
+    if (request.conversationId) {
+      unsupported.push('conversationId');
+    }
+
+    if (unsupported.length === 0) {
+      return;
+    }
+
+    const message =
+      'OpenAIChatCompletionsModel does not support server-managed conversation state ' +
+      `(${unsupported.join(', ')}). Chat Completions requires callers to pass the full ` +
+      'conversation history; use a Responses API model for previousResponseId or a ' +
+      'conversation-capable model for conversationId.';
+
+    if (this.#strictFeatureValidation) {
+      throw new UserError(message);
+    }
+
+    if (!this.#hasWarnedUnsupportedConversationState) {
+      logger.warn(
+        `${message} Ignoring unsupported server-managed conversation state; ` +
+          'enable strict feature validation to raise an error instead.',
+      );
+      this.#hasWarnedUnsupportedConversationState = true;
+    }
+  }
+
+  #handleUnsupportedPrompt(request: ModelRequest) {
+    if (!request.prompt) {
+      return;
+    }
+
+    const message =
+      'Reusable prompts are only supported by the Responses API. ' +
+      'OpenAIChatCompletionsModel does not support prompt; use a Responses model instead.';
+
+    if (this.#strictFeatureValidation) {
+      throw new UserError(message);
+    }
+
+    if (!this.#hasWarnedUnsupportedPrompt) {
+      logger.warn(
+        `${message} Ignoring prompt; enable strict feature validation to raise an error instead.`,
+      );
+      this.#hasWarnedUnsupportedPrompt = true;
+    }
+  }
+
+  #handleUnsupportedReasoningSettings(request: ModelRequest) {
+    const reasoning = request.modelSettings.reasoning;
+    if (!reasoning) {
+      return;
+    }
+
+    const unsupported = (['mode', 'context'] as const).filter(
+      (name) => reasoning[name] !== undefined && reasoning[name] !== null,
+    );
+    if (unsupported.length === 0) {
+      return;
+    }
+
+    const unsupportedParams = unsupported
+      .map((name) => `reasoning.${name}`)
+      .join(', ');
+    const message =
+      `OpenAIChatCompletionsModel does not support ${unsupportedParams}. ` +
+      'These reasoning settings require the Responses API; Chat Completions only uses reasoning.effort.';
+
+    if (this.#strictFeatureValidation) {
+      throw new UserError(message);
+    }
+
+    if (!this.#hasWarnedUnsupportedReasoningSettings) {
+      logger.warn(
+        `${message} Ignoring unsupported reasoning settings; ` +
+          'enable strict feature validation to raise an error instead.',
+      );
+      this.#hasWarnedUnsupportedReasoningSettings = true;
+    }
+  }
+
   /**
    * @internal
    */
@@ -273,7 +687,7 @@ export class OpenAIChatCompletionsModel implements Model {
     request: ModelRequest,
     span: Span<GenerationSpanData> | undefined,
     stream: true,
-  ): Promise<Stream<OpenAI.Chat.Completions.ChatCompletionChunk>>;
+  ): Promise<ChatCompletionStreamResult>;
   async #fetchResponse(
     request: ModelRequest,
     span: Span<GenerationSpanData> | undefined,
@@ -284,12 +698,51 @@ export class OpenAIChatCompletionsModel implements Model {
     span: Span<GenerationSpanData> | undefined,
     stream: boolean,
   ): Promise<
-    | Stream<OpenAI.Chat.Completions.ChatCompletionChunk>
-    | OpenAI.Chat.Completions.ChatCompletion
+    ChatCompletionStreamResult | OpenAI.Chat.Completions.ChatCompletion
   > {
     const tools: OpenAI.Chat.Completions.ChatCompletionTool[] = [];
     if (request.tools) {
       for (const tool of request.tools) {
+        if (
+          (tool.type === 'function' ||
+            tool.type === 'shell' ||
+            tool.type === 'apply_patch') &&
+          tool.allowedCallers?.some((caller) => caller === 'programmatic')
+        ) {
+          throw new UserError(
+            'Tools callable from Programmatic Tool Calling are only supported with the Responses API.',
+          );
+        }
+        if (tool.type === 'function' && tool.outputSchema) {
+          throw new UserError(
+            'Function tool outputSchema is only supported with the Responses API.',
+          );
+        }
+        if (
+          tool.type === 'hosted_tool' &&
+          (tool.providerData?.type === 'programmatic_tool_calling' ||
+            (Array.isArray(tool.providerData?.allowed_callers) &&
+              tool.providerData.allowed_callers.includes('programmatic')))
+        ) {
+          throw new UserError(
+            'Programmatic Tool Calling is only supported with the Responses API.',
+          );
+        }
+        if (tool.type === 'function') {
+          if (
+            typeof tool.namespace === 'string' &&
+            tool.namespace.trim().length > 0
+          ) {
+            throw new UserError(
+              'Namespaced function tools created with toolNamespace() are only supported with the Responses API.',
+            );
+          }
+          if (tool.deferLoading === true) {
+            throw new UserError(
+              'Function tools with deferLoading: true are only supported with the Responses API.',
+            );
+          }
+        }
         tools.push(toolToOpenAI(tool));
       }
     }
@@ -299,17 +752,11 @@ export class OpenAIChatCompletionsModel implements Model {
       }
     }
     const responseFormat = getResponseFormat(request.outputType);
+    const parallelToolCalls = request.modelSettings.parallelToolCalls;
 
-    let parallelToolCalls: boolean | undefined = undefined;
-    if (typeof request.modelSettings.parallelToolCalls === 'boolean') {
-      if (request.modelSettings.parallelToolCalls && tools.length === 0) {
-        throw new Error('Parallel tool calls are not supported without tools');
-      }
-
-      parallelToolCalls = request.modelSettings.parallelToolCalls;
-    }
-
-    const messages = itemsToMessages(request.input);
+    const messages = itemsToMessages(request.input, {
+      strictFeatureValidation: this.#strictFeatureValidation,
+    });
     if (request.systemInstructions) {
       messages.unshift({
         content: request.systemInstructions,
@@ -321,10 +768,28 @@ export class OpenAIChatCompletionsModel implements Model {
       span.spanData.input = messages;
     }
 
-    const providerData = request.modelSettings.providerData ?? {};
+    const providerData = { ...(request.modelSettings.providerData ?? {}) };
+    const requestInternal = (
+      request as ModelRequest & {
+        _internal?: {
+          reasoningEffortImplicit?: boolean;
+          guardedHandoff?: boolean;
+        };
+      }
+    )._internal;
+    if (requestInternal?.guardedHandoff && 'messages' in providerData) {
+      throw new UserError(
+        'A guarded handoff cannot override the checked messages.',
+      );
+    }
+    const omitImplicitReasoningEffort =
+      requestInternal?.reasoningEffortImplicit === true &&
+      (providerData.reasoning_effort !== undefined ||
+        (tools.length > 0 && GPT_56_MODEL_PATTERN.test(this.#model)));
     if (
       request.modelSettings.reasoning &&
-      request.modelSettings.reasoning.effort
+      request.modelSettings.reasoning.effort &&
+      !omitImplicitReasoningEffort
     ) {
       // merge the top-level reasoning.effort into provider data
       providerData.reasoning_effort = request.modelSettings.reasoning.effort;
@@ -340,6 +805,21 @@ export class OpenAIChatCompletionsModel implements Model {
       | (OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming &
           Record<string, unknown>);
 
+    // Keep the existing mapping for compatible providers, explicit overrides, and predicted outputs.
+    const { maxTokens } = request.modelSettings;
+    const tokenLimitField =
+      maxTokens !== undefined &&
+      isOfficialOpenAIEndpoint(this.#client.baseURL, 'http') &&
+      ![
+        'max_tokens',
+        'max_completion_tokens',
+        'prediction',
+        'predictive_response',
+        'speculative_completion',
+      ].some((key) => Object.prototype.hasOwnProperty.call(providerData, key))
+        ? 'max_completion_tokens'
+        : 'max_tokens';
+
     const requestData: ChatCompletionRequestParams = {
       model: this.#model,
       messages,
@@ -348,21 +828,46 @@ export class OpenAIChatCompletionsModel implements Model {
       top_p: request.modelSettings.topP,
       frequency_penalty: request.modelSettings.frequencyPenalty,
       presence_penalty: request.modelSettings.presencePenalty,
-      max_tokens: request.modelSettings.maxTokens,
-      tool_choice: convertToolChoice(request.modelSettings.toolChoice),
-      parallel_tool_calls: parallelToolCalls,
+      [tokenLimitField]: maxTokens,
+      tool_choice: getCompatibleToolChoice(
+        request.modelSettings.toolChoice,
+        tools,
+      ),
+      ...(tools.length > 0 && typeof parallelToolCalls === 'boolean'
+        ? { parallel_tool_calls: parallelToolCalls }
+        : {}),
       stream: stream ? true : false,
       stream_options: stream ? { include_usage: true } : undefined,
       store: request.modelSettings.store,
-      prompt_cache_retention: request.modelSettings.promptCacheRetention,
+      prompt_cache_retention: normalizePromptCacheRetention(
+        request.modelSettings.promptCacheRetention,
+      ),
+      prompt_cache_options: request.modelSettings.promptCacheOptions,
       ...providerData,
     };
+
+    // These Chat Completions models require non-reasoning mode for function tools.
+    if (
+      (requestData.model === 'gpt-6-sol' ||
+        requestData.model === 'gpt-6-luna') &&
+      requestData.tools === tools &&
+      (requestInternal?.reasoningEffortImplicit ??
+        request.modelSettings.reasoning?.effort === undefined) &&
+      request.modelSettings.providerData?.reasoning_effort === undefined &&
+      isOfficialOpenAIEndpoint(this.#client.baseURL, 'http')
+    ) {
+      requestData.reasoning_effort = 'none';
+    }
+
+    if (!requestData.tools?.length) {
+      delete requestData.parallel_tool_calls;
+    }
 
     if (responseFormat) {
       requestData.response_format = responseFormat;
     }
 
-    if (logger.dontLogModelData) {
+    if (logger.dontLogModelData || logger.dontLogToolData) {
       logger.debug('Calling LLM');
     } else {
       logger.debug(
@@ -370,17 +875,82 @@ export class OpenAIChatCompletionsModel implements Model {
       );
     }
 
-    const completion = await this.#client.chat.completions.create(requestData, {
+    const requestOptions: {
+      headers: typeof HEADERS;
+      signal: AbortSignal | undefined;
+      maxRetries?: number;
+    } = {
       headers: HEADERS,
       signal: request.signal,
-    });
+    };
+    if (
+      (
+        request as ModelRequest & {
+          _internal?: { runnerManagedRetry?: boolean };
+        }
+      )._internal?.runnerManagedRetry === true
+    ) {
+      requestOptions.maxRetries = 0;
+    }
 
-    if (logger.dontLogModelData) {
+    if (
+      request.tracing === true &&
+      span &&
+      !(span instanceof NoopSpan) &&
+      Array.isArray(requestData.tools) &&
+      requestData.tools.length > 0
+    ) {
+      try {
+        // A compatible client may rewrite nested request schemas during dispatch.
+        span.spanData.tools = structuredClone(requestData.tools);
+      } catch {
+        // A provider-specific value that cannot be copied must not prevent dispatch.
+      }
+    }
+
+    const completionPromise = this.#client.chat.completions.create(
+      requestData,
+      requestOptions,
+    );
+
+    let completion:
+      | Stream<OpenAI.Chat.Completions.ChatCompletionChunk>
+      | OpenAI.Chat.Completions.ChatCompletion;
+    let requestId: string | undefined;
+    if (stream) {
+      const withResponse = (
+        completionPromise as ChatCompletionStreamWithRequestId
+      ).withResponse;
+      if (typeof withResponse === 'function') {
+        const streamedResponse = await withResponse.call(completionPromise);
+        completion = streamedResponse.data;
+        requestId = normalizeRequestId(streamedResponse.request_id);
+      } else {
+        completion =
+          (await completionPromise) as Stream<OpenAI.Chat.Completions.ChatCompletionChunk>;
+      }
+    } else {
+      completion =
+        (await completionPromise) as OpenAI.Chat.Completions.ChatCompletion;
+    }
+
+    // The completion may still contain arbitrary provider filter reasons here.
+    if (
+      this.#recognizeExtendedContentFilter ||
+      logger.dontLogModelData ||
+      logger.dontLogToolData
+    ) {
       logger.debug('Response received');
     } else {
       logger.debug(`Response received: ${JSON.stringify(completion, null, 2)}`);
     }
-    return completion;
+    return stream
+      ? {
+          stream:
+            completion as Stream<OpenAI.Chat.Completions.ChatCompletionChunk>,
+          ...(requestId ? { requestId } : {}),
+        }
+      : (completion as OpenAI.Chat.Completions.ChatCompletion);
   }
 }
 
@@ -414,7 +984,7 @@ function getResponseFormat(
 
 function toResponseUsage(
   usage: CompletionUsage,
-): OpenAI.Responses.ResponseUsage & { requests: number } {
+): UsageInput & { requests: number } {
   return {
     requests: 1,
     input_tokens: usage.prompt_tokens,
@@ -422,6 +992,9 @@ function toResponseUsage(
     total_tokens: usage.total_tokens,
     input_tokens_details: {
       cached_tokens: usage.prompt_tokens_details?.cached_tokens || 0,
+      ...(typeof usage.prompt_tokens_details?.cache_write_tokens === 'number'
+        ? { cache_write_tokens: usage.prompt_tokens_details.cache_write_tokens }
+        : {}),
     },
     output_tokens_details: {
       reasoning_tokens: usage.completion_tokens_details?.reasoning_tokens || 0,

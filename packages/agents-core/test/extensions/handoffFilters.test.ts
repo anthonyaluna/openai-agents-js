@@ -4,8 +4,12 @@ import {
   RunHandoffCallItem,
   RunHandoffOutputItem,
   RunMessageOutputItem,
+  RunReasoningItem,
+  RunToolApprovalItem,
   RunToolCallItem,
   RunToolCallOutputItem,
+  RunToolSearchCallItem,
+  RunToolSearchOutputItem,
 } from '../../src/items';
 import type { AgentInputItem } from '../../src/types';
 import type * as protocol from '../../src/types/protocol';
@@ -73,6 +77,62 @@ const applyPatchCallResult: protocol.ApplyPatchCallResultItem = {
   output: 'done',
 };
 
+const programCall: protocol.ProgramCallItem = {
+  type: 'program',
+  callId: 'program-call',
+  code: 'text("done")',
+  fingerprint: 'program-fingerprint',
+};
+
+const programCallResult: protocol.ProgramCallResultItem = {
+  type: 'program_output',
+  callId: 'program-call',
+  output: 'done',
+  status: 'completed',
+};
+
+const toolSearchCall: protocol.ToolSearchCallItem = {
+  type: 'tool_search_call',
+  id: 'tool-search-call',
+  status: 'completed',
+  arguments: {
+    paths: ['crm'],
+    query: 'lookup account',
+  },
+};
+
+const toolSearchOutput: protocol.ToolSearchOutputItem = {
+  type: 'tool_search_output',
+  id: 'tool-search-output',
+  status: 'completed',
+  tools: [
+    {
+      type: 'tool_reference',
+      functionName: 'lookup_account',
+      namespace: 'crm',
+    },
+  ],
+};
+
+const reasoningItem: protocol.ReasoningItem = {
+  type: 'reasoning',
+  content: [{ type: 'input_text', text: 'thinking' }],
+};
+
+const hostedMcpApprovalRequest: protocol.HostedToolCallItem = {
+  type: 'hosted_tool_call',
+  id: 'approval-1',
+  name: 'lookup_account',
+  status: 'in_progress',
+  providerData: {
+    type: 'mcp_approval_request',
+    id: 'approval-1',
+    server_label: 'crm',
+    name: 'lookup_account',
+    arguments: '{}',
+  },
+};
+
 describe('removeAllTools', () => {
   test('should be available', () => {
     const result = removeAllTools({
@@ -102,11 +162,15 @@ describe('removeAllTools', () => {
       preHandoffItems: [
         new RunHandoffCallItem(TEST_MODEL_FUNCTION_CALL, TEST_AGENT),
         message,
+        new RunToolSearchCallItem(toolSearchCall, TEST_AGENT),
         new RunToolCallItem(TEST_MODEL_FUNCTION_CALL, TEST_AGENT),
+        new RunReasoningItem(reasoningItem, TEST_AGENT),
       ],
       newItems: [
+        new RunToolSearchOutputItem(toolSearchOutput, TEST_AGENT),
         new RunToolCallOutputItem(functionCallResult, TEST_AGENT, 'ok'),
         new RunHandoffOutputItem(functionCallResult, TEST_AGENT, TEST_AGENT),
+        new RunToolApprovalItem(hostedMcpApprovalRequest, TEST_AGENT),
         anotherMessage,
       ],
     });
@@ -126,6 +190,8 @@ describe('removeAllTools', () => {
       userMessage,
       TEST_MODEL_FUNCTION_CALL,
       functionCallResult,
+      toolSearchCall,
+      toolSearchOutput,
       computerCall,
       computerCallResult,
       hostedToolCall,
@@ -133,6 +199,9 @@ describe('removeAllTools', () => {
       shellCallResult,
       applyPatchCall,
       applyPatchCallResult,
+      programCall,
+      programCallResult,
+      reasoningItem,
     ];
 
     const result = removeAllTools({
@@ -142,7 +211,7 @@ describe('removeAllTools', () => {
     });
 
     expect(result.inputHistory).toStrictEqual([userMessage]);
-    expect(history).toHaveLength(10);
+    expect(history).toHaveLength(15);
     expect((result.inputHistory as AgentInputItem[])[0]).toBe(userMessage);
   });
 });

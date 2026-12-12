@@ -2,7 +2,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { execSync, spawnSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 
 const { console, process } = globalThis;
 
@@ -41,18 +41,17 @@ Options:
 `);
 }
 
-function run(cmd, options = {}) {
-  return execSync(cmd, {
+function run(args) {
+  return execFileSync('git', args, {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: EXEC_MAX_BUFFER,
-    ...options,
   }).trim();
 }
 
-function runOptional(cmd) {
+function runOptional(args) {
   try {
-    return run(cmd);
+    return run(args);
   } catch (_error) {
     return '';
   }
@@ -152,6 +151,99 @@ function readFileFromGit(ref, filePath) {
   return result.stdout;
 }
 
+function readFileAtRefOrWorktree(ref, filePath, preferWorkingTree = false) {
+  if (preferWorkingTree) {
+    const contents = readFileSafe(filePath);
+    if (contents !== null) return contents;
+  }
+  return readFileFromGit(ref, filePath);
+}
+
+function parseJsonSafe(contents) {
+  if (!contents) return null;
+  try {
+    return JSON.parse(contents);
+  } catch (_error) {
+    return null;
+  }
+}
+
+function cloneJsonValue(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function stripReleaseOnlyPackageJsonFields(packageJson) {
+  if (!packageJson || typeof packageJson !== 'object') return packageJson;
+  const normalized = cloneJsonValue(packageJson);
+  delete normalized.version;
+  return normalized;
+}
+
+function isReleaseManagedPackageFile(filePath, dir) {
+  return (
+    filePath === `packages/${dir}/CHANGELOG.md` ||
+    filePath === `packages/${dir}/package.json` ||
+    filePath === `packages/${dir}/src/metadata.ts`
+  );
+}
+
+function hasMeaningfulPackageJsonChanges({
+  dir,
+  baseSha,
+  headSha,
+  includeWorkingTree,
+}) {
+  const filePath = `packages/${dir}/package.json`;
+  const basePackageJson = parseJsonSafe(readFileFromGit(baseSha, filePath));
+  const headPackageJson = parseJsonSafe(
+    readFileAtRefOrWorktree(headSha, filePath, includeWorkingTree),
+  );
+
+  if (!basePackageJson || !headPackageJson) {
+    return true;
+  }
+
+  return (
+    JSON.stringify(stripReleaseOnlyPackageJsonFields(basePackageJson)) !==
+    JSON.stringify(stripReleaseOnlyPackageJsonFields(headPackageJson))
+  );
+}
+
+function collectRelevantPackageDirs({
+  changedPackageDirs,
+  packageFilesByDir,
+  baseSha,
+  headSha,
+  includeWorkingTree,
+}) {
+  const relevantDirs = new Set();
+
+  for (const dir of changedPackageDirs) {
+    const files = packageFilesByDir.get(dir) || [];
+    const onlyReleaseManagedFiles =
+      files.length > 0 &&
+      files.every((filePath) => isReleaseManagedPackageFile(filePath, dir));
+    const meaningfulPackageJsonChanges = files.includes(
+      `packages/${dir}/package.json`,
+    )
+      ? hasMeaningfulPackageJsonChanges({
+          dir,
+          baseSha,
+          headSha,
+          includeWorkingTree,
+        })
+      : false;
+
+    if (onlyReleaseManagedFiles && !meaningfulPackageJsonChanges) {
+      continue;
+    }
+
+    relevantDirs.add(dir);
+  }
+
+  return relevantDirs;
+}
+
 function readEventPayload() {
   const eventPath = process.env.GITHUB_EVENT_PATH;
   if (!eventPath) return null;
@@ -171,6 +263,7 @@ function renderPrompt(template, data) {
     .replaceAll('{{CHANGED_FILES}}', data.changedFiles)
     .replaceAll('{{CHANGESET_FILES}}', data.changesetFiles)
     .replaceAll('{{PR_BODY}}', data.prBody)
+    .replaceAll('{{PR_LABELS}}', data.prLabels)
     .replaceAll('{{PACKAGE_DIFF}}', data.packageDiff)
     .replaceAll('{{UNKNOWN_PACKAGE_DIRS}}', data.unknownPackageDirs);
 }
@@ -181,7 +274,7 @@ function formatChangesetFiles(entries) {
     .map((entry) => {
       const header = `File: ${entry.path} (${entry.status || 'unknown'})`;
       const content = entry.content ? entry.content.trimEnd() : '(missing)';
-      return `${header}\n${content}`;
+      return `${header}\n\n\`\`\`md\n${content}\n\`\`\``;
     })
     .join('\n\n');
 }
@@ -200,7 +293,7 @@ async function main() {
     process.exit(0);
   }
 
-  const repoRoot = run('git rev-parse --show-toplevel');
+  const repoRoot = run(['rev-parse', '--show-toplevel']);
   process.chdir(repoRoot);
 
   const eventPayload = readEventPayload();
@@ -210,7 +303,7 @@ async function main() {
   const baseRef =
     options.base ||
     eventBaseSha ||
-    (runOptional('git rev-parse --verify origin/main')
+    (runOptional(['rev-parse', '--verify', 'origin/main'])
       ? 'origin/main'
       : 'main');
   const headRef = options.head || eventHeadSha || 'HEAD';
@@ -218,8 +311,8 @@ async function main() {
   let baseSha;
   let headSha;
   try {
-    headSha = run(`git rev-parse ${headRef}`);
-    baseSha = run(`git merge-base ${baseRef} ${headRef}`);
+    headSha = run(['rev-parse', headRef]);
+    baseSha = run(['merge-base', baseRef, headRef]);
   } catch (error) {
     console.error(`Failed to resolve git refs: ${error.message}`);
     process.exit(1);
@@ -227,23 +320,30 @@ async function main() {
 
   const includeWorkingTree = !options.ci;
   const changes = new Map();
-  const committedDiff = runOptional(
-    `git diff --name-status ${baseSha} ${headSha}`,
-  );
+  const committedDiff = runOptional([
+    'diff',
+    '--name-status',
+    baseSha,
+    headSha,
+  ]);
   for (const entry of parseNameStatus(committedDiff)) {
     changes.set(entry.path, entry.status);
   }
 
   if (includeWorkingTree) {
-    const staged = runOptional('git diff --name-status --cached');
-    const unstaged = runOptional('git diff --name-status');
+    const staged = runOptional(['diff', '--name-status', '--cached']);
+    const unstaged = runOptional(['diff', '--name-status']);
     for (const entry of parseNameStatus(staged)) {
       changes.set(entry.path, entry.status);
     }
     for (const entry of parseNameStatus(unstaged)) {
       changes.set(entry.path, entry.status);
     }
-    const untracked = runOptional('git ls-files --others --exclude-standard');
+    const untracked = runOptional([
+      'ls-files',
+      '--others',
+      '--exclude-standard',
+    ]);
     for (const line of untracked.split(/\r?\n/).filter(Boolean)) {
       changes.set(line, 'A');
     }
@@ -270,20 +370,36 @@ async function main() {
     }
   }
 
-  const changedPackages = new Set();
+  const changedPackageDirs = new Set();
+  const packageFilesByDir = new Map();
   const unknownPackageDirs = new Set();
   for (const filePath of changes.keys()) {
     if (!filePath.startsWith('packages/')) continue;
     const parts = filePath.split('/');
     const dir = parts[1];
     if (!dir) continue;
+    changedPackageDirs.add(dir);
+    const files = packageFilesByDir.get(dir) || [];
+    files.push(filePath);
+    packageFilesByDir.set(dir, files);
     const packageName = packageNameByDir.get(dir);
-    if (packageName) {
-      changedPackages.add(packageName);
-    } else {
+    if (!packageName) {
       unknownPackageDirs.add(dir);
     }
   }
+
+  const relevantPackageDirs = collectRelevantPackageDirs({
+    changedPackageDirs,
+    packageFilesByDir,
+    baseSha,
+    headSha,
+    includeWorkingTree,
+  });
+  const changedPackages = new Set(
+    [...relevantPackageDirs]
+      .map((dir) => packageNameByDir.get(dir))
+      .filter(Boolean),
+  );
 
   const changesetPaths = [...changes.keys()].filter((filePath) =>
     isChangesetFile(filePath),
@@ -291,10 +407,10 @@ async function main() {
   const changesetEntries = changesetPaths
     .map((filePath) => {
       const status = changes.get(filePath) || 'unknown';
+      if (status.startsWith('D')) return null;
       const content =
         readFileSafe(filePath) || readFileFromGit(headSha, filePath);
       if (!content) {
-        if (status.startsWith('D')) return null;
         if (status.startsWith('R') || status.startsWith('C')) return null;
       }
       return { path: filePath, status, content };
@@ -302,29 +418,47 @@ async function main() {
     .filter(Boolean);
 
   const diffSections = [];
-  const committedPackageDiff = runOptional(
-    `git diff ${baseSha} ${headSha} -- packages`,
+  const relevantPackagePaths = [...relevantPackageDirs].map(
+    (dir) => `packages/${dir}`,
   );
+  const committedPackageDiff =
+    relevantPackagePaths.length > 0
+      ? runOptional(['diff', baseSha, headSha, '--', ...relevantPackagePaths])
+      : '';
   if (committedPackageDiff) {
     diffSections.push(`Committed diff (packages):\n${committedPackageDiff}`);
   }
 
   if (includeWorkingTree) {
-    const stagedPackageDiff = runOptional('git diff --cached -- packages');
-    if (stagedPackageDiff) {
+    const stagedPackageDiff =
+      relevantPackagePaths.length > 0
+        ? runOptional(['diff', '--cached', '--', ...relevantPackagePaths])
+        : '';
+    if (stagedPackageDiff && relevantPackageDirs.size > 0) {
       diffSections.push(`Staged diff (packages):\n${stagedPackageDiff}`);
     }
-    const unstagedPackageDiff = runOptional('git diff -- packages');
-    if (unstagedPackageDiff) {
+    const unstagedPackageDiff =
+      relevantPackagePaths.length > 0
+        ? runOptional(['diff', '--', ...relevantPackagePaths])
+        : '';
+    if (unstagedPackageDiff && relevantPackageDirs.size > 0) {
       diffSections.push(`Unstaged diff (packages):\n${unstagedPackageDiff}`);
     }
 
     const untrackedPackageDiffs = [];
     for (const filePath of changes.keys()) {
       if (!filePath.startsWith('packages/')) continue;
+      const dir = filePath.split('/')[1];
+      if (!dir || !relevantPackageDirs.has(dir)) continue;
       if (!fs.existsSync(filePath)) continue;
       if (
-        !runOptional(`git ls-files --others --exclude-standard -- ${filePath}`)
+        !runOptional([
+          'ls-files',
+          '--others',
+          '--exclude-standard',
+          '--',
+          filePath,
+        ])
       )
         continue;
       const diff = getDiffNoIndex(filePath);
@@ -344,6 +478,15 @@ async function main() {
   const prBody = options.ci
     ? eventPayload?.pull_request?.body || '(none)'
     : '(not provided)';
+  const prLabels = options.ci
+    ? eventPayload?.pull_request?.labels
+        ?.map((label) =>
+          typeof label === 'string' ? label : label?.name || '',
+        )
+        .filter(Boolean)
+        .sort()
+        .join(', ') || '(none)'
+    : '(not provided)';
 
   const promptTemplate = readFileSafe(PROMPT_PATH);
   if (!promptTemplate) {
@@ -354,9 +497,18 @@ async function main() {
   const prompt = renderPrompt(promptTemplate, {
     allowedPackages: ALLOWED_PACKAGES.join(', '),
     changedPackages: [...changedPackages].sort().join(', ') || '(none)',
-    changedFiles: [...changes.keys()].sort().join('\n') || '(none)',
+    changedFiles:
+      [...changes.keys()]
+        .filter((filePath) => {
+          if (!filePath.startsWith('packages/')) return true;
+          const dir = filePath.split('/')[1];
+          return Boolean(dir && relevantPackageDirs.has(dir));
+        })
+        .sort()
+        .join('\n') || '(none)',
     changesetFiles: formatChangesetFiles(changesetEntries),
     prBody,
+    prLabels,
     packageDiff,
     unknownPackageDirs: [...unknownPackageDirs].sort().join(', ') || '(none)',
   });

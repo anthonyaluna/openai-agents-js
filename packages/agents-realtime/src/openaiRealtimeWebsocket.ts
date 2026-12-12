@@ -8,15 +8,68 @@ import {
   RealtimeTransportLayer,
 } from './transportLayer';
 
-import { RealtimeClientMessage, RealtimeSessionConfig } from './clientMessages';
+import {
+  RealtimeClientMessage,
+  RealtimeSessionConfig,
+  RealtimeAudioFormat,
+} from './clientMessages';
 import {
   OpenAIRealtimeBase,
   OpenAIRealtimeBaseOptions,
 } from './openaiRealtimeBase';
+import { ResponseCreateSequencer } from './responseCreateSequencer';
 import { base64ToArrayBuffer, HEADERS, WEBSOCKET_META } from './utils';
 import { UserError } from '@openai/agents-core';
 import { TransportLayerAudio } from './transportLayerEvents';
 import { parseRealtimeEvent } from './openaiRealtimeEvents';
+
+// The transport and session can come from different CJS and ESM entry points.
+// Keep the synchronous check on the transport without changing event payloads.
+const playbackEvent = Symbol.for('openai.agents.realtime.playbackEvent');
+
+export type PlaybackPart = {
+  response_id: string;
+  item_id: string;
+  content_index: number;
+};
+
+export function samePlaybackPart(a: PlaybackPart | undefined, b: PlaybackPart) {
+  return (
+    a !== undefined &&
+    a.response_id === b.response_id &&
+    a.item_id === b.item_id &&
+    a.content_index === b.content_index
+  );
+}
+
+type PlaybackEvents = {
+  sessionAttached: boolean;
+  audio?: {
+    part: PlaybackPart;
+    interrupted: boolean;
+    isCurrent: () => boolean;
+    deliver: () => void;
+  };
+  audio_done?: (playing?: PlaybackPart) => boolean;
+  audio_interrupted?: () => boolean;
+};
+
+export function getPlaybackEvents(transport: RealtimeTransportLayer) {
+  return (transport as { [playbackEvent]?: PlaybackEvents })[playbackEvent];
+}
+
+function audioDurationMs(byteLength: number, format?: RealtimeAudioFormat) {
+  if (typeof format === 'string') {
+    return format.startsWith('g711_') ? byteLength / 8 : byteLength / 24 / 2;
+  }
+  if (format?.type === 'audio/pcmu' || format?.type === 'audio/pcma') {
+    return byteLength / 8;
+  }
+  if (format?.type === 'audio/pcm') {
+    return (byteLength / 2 / (format.rate ?? 24000)) * 1000;
+  }
+  return byteLength / 24 / 2;
+}
 
 /**
  * The connection state of the WebSocket connection.
@@ -39,6 +92,18 @@ export interface CreateWebSocketOptions {
   url: string;
   apiKey: string;
 }
+
+type WebSocketConnectionAttempt = {
+  previousModel: OpenAIRealtimeBase['currentModel'];
+  previousApiKey: string | undefined;
+  previousUrl: string | undefined;
+  previousDefaultUrl: string | undefined;
+  cancellationError: Error;
+  failureSelected: boolean;
+  selectedFailure?: unknown;
+  rejectCancellation: (reason?: unknown) => void;
+  rejectSetup?: (reason?: unknown) => void;
+};
 
 /**
  * The options for the OpenAI Realtime WebSocket transport layer.
@@ -91,8 +156,19 @@ export class OpenAIRealtimeWebSocket
     websocket: undefined,
   };
   #useInsecureApiKey: boolean;
-  #currentItemId: string | undefined;
-  #currentAudioContentIndex: number | undefined;
+  #playbackEvents: PlaybackEvents = { sessionAttached: false };
+  #currentPlayback:
+    | (PlaybackPart & {
+        interrupting: boolean;
+        generationDone: boolean;
+        undeliveredDeltas: number;
+      })
+    | undefined;
+  #defaultResponseId: string | undefined;
+  #responseAudio = new Map<
+    string,
+    { format: RealtimeAudioFormat | undefined; interrupted: boolean }
+  >();
   /**
    * Timestamp maintained by the transport layer to aid with the calculation of the elapsed time
    * since the response started to compute the right interruption time.
@@ -102,18 +178,121 @@ export class OpenAIRealtimeWebSocket
    */
   protected _firstAudioTimestamp: number | undefined;
   protected _audioLengthMs: number = 0;
-  #ongoingResponse: boolean = false;
   #createWebSocket?: (options: CreateWebSocketOptions) => Promise<WebSocket>;
   #skipOpenEventListeners?: boolean;
+  #connectionAttempt: WebSocketConnectionAttempt | undefined;
+  #responseCreateSequencer = new ResponseCreateSequencer(
+    (event) => this.#sendEventNow(event),
+    (error) => this._onError(error),
+  );
   #resetAudioPlaybackState() {
-    this.#currentItemId = undefined;
+    this.#currentPlayback = undefined;
     this._firstAudioTimestamp = undefined;
     this._audioLengthMs = 0;
-    this.#currentAudioContentIndex = undefined;
+  }
+
+  #transitionToDisconnected(websocket?: WebSocket) {
+    if (websocket && this.#state.websocket !== websocket) {
+      return;
+    }
+
+    this.#responseCreateSequencer.releaseWaiters();
+    this.#defaultResponseId = undefined;
+    this.#responseAudio.clear();
+    this.#resetAudioPlaybackState();
+
+    if (this.#state.status === 'disconnected') {
+      return;
+    }
+
+    this.#state = {
+      status: 'disconnected',
+      websocket: undefined,
+    };
+
+    let notificationError: unknown;
+    try {
+      this.emit('connection_change', this.#state.status);
+    } catch (error) {
+      notificationError = error;
+    }
+    try {
+      this._onClose();
+    } catch (error) {
+      notificationError ??= error;
+    }
+
+    if (notificationError) {
+      throw notificationError;
+    }
+  }
+
+  #reportError(error: unknown) {
+    try {
+      this._onError(error);
+    } catch {
+      // Error observers must not interrupt connection state cleanup.
+    }
+  }
+
+  #restoreConnectionConfig(attempt: WebSocketConnectionAttempt) {
+    this.currentModel = attempt.previousModel;
+    this.#apiKey = attempt.previousApiKey;
+    this.#url = attempt.previousUrl;
+    this.#defaultUrl = attempt.previousDefaultUrl;
+  }
+
+  #releaseConnectionAttempt(attempt: WebSocketConnectionAttempt) {
+    if (this.#connectionAttempt !== attempt) {
+      return false;
+    }
+
+    this.#restoreConnectionConfig(attempt);
+    this.#connectionAttempt = undefined;
+    return true;
+  }
+
+  #selectConnectionFailure(
+    attempt: WebSocketConnectionAttempt,
+    failure: unknown,
+  ) {
+    if (!attempt.failureSelected) {
+      attempt.failureSelected = true;
+      attempt.selectedFailure = failure;
+    }
+  }
+
+  #getConnectionFailure(attempt: WebSocketConnectionAttempt) {
+    return attempt.failureSelected
+      ? attempt.selectedFailure
+      : attempt.cancellationError;
+  }
+
+  #closeWebSocket(websocket: WebSocket | undefined) {
+    let cleanupError: unknown;
+
+    try {
+      this.#transitionToDisconnected(websocket);
+    } catch (error) {
+      cleanupError = error;
+    }
+
+    try {
+      websocket?.close();
+    } catch (error) {
+      cleanupError ??= error;
+    }
+
+    if (cleanupError) {
+      throw cleanupError;
+    }
   }
 
   constructor(options: OpenAIRealtimeWebSocketOptions = {}) {
     super(options);
+    Object.defineProperty(this, playbackEvent, {
+      value: this.#playbackEvents,
+    });
     this.#url = options.url;
     this.#defaultUrl = options.url;
     this.#useInsecureApiKey = options.useInsecureApiKey ?? false;
@@ -151,7 +330,7 @@ export class OpenAIRealtimeWebSocket
    * The current item ID of the ongoing response.
    */
   protected get currentItemId() {
-    return this.#currentItemId;
+    return this.#currentPlayback?.item_id;
   }
 
   /**
@@ -165,18 +344,34 @@ export class OpenAIRealtimeWebSocket
     this.emit('audio', audioEvent);
   }
 
+  #dispatchPlaybackEvent<
+    K extends 'audio' | 'audio_done' | 'audio_interrupted',
+  >(type: K, event: PlaybackEvents[K], dispatch: () => void) {
+    const previous = this.#playbackEvents[type];
+    this.#playbackEvents[type] = event;
+    try {
+      dispatch();
+    } finally {
+      this.#playbackEvents[type] = previous;
+    }
+  }
+
   protected override _afterAudioDoneEvent() {
-    this.#resetAudioPlaybackState();
+    // Generation can finish while the application still has buffered audio.
+    const playback = this.#currentPlayback;
+    if (playback && this.#playbackEvents.audio_done?.(playback)) {
+      playback.generationDone = true;
+    }
   }
 
   async #setupWebSocket(
     resolve: (value: void) => void,
     reject: (reason?: any) => void,
     sessionConfig: Partial<RealtimeSessionConfig>,
+    attempt: WebSocketConnectionAttempt,
   ) {
     if (this.#state.websocket) {
-      resolve();
-      return;
+      throw new UserError('WebSocket is already connected or connecting.');
     }
 
     if (!this.#apiKey) {
@@ -221,6 +416,16 @@ export class OpenAIRealtimeWebSocket
 
       ws = new WebSocket(this.#url!, websocketArguments as any);
     }
+
+    if (this.#connectionAttempt !== attempt) {
+      try {
+        ws.close();
+      } catch (cleanupError) {
+        this.#reportError(cleanupError);
+      }
+      throw attempt.cancellationError;
+    }
+
     this.#state = {
       status: 'connecting',
       websocket: ws,
@@ -228,12 +433,32 @@ export class OpenAIRealtimeWebSocket
     this.emit('connection_change', this.#state.status);
 
     const onSocketOpenReady = () => {
+      const isActiveConnection = () =>
+        this.#connectionAttempt === attempt && this.#state.websocket === ws;
+      if (!isActiveConnection()) {
+        return;
+      }
+
       this.#state = {
         status: 'connected',
         websocket: ws,
       };
-      this.emit('connection_change', this.#state.status);
-      this._onOpen();
+
+      try {
+        this.emit('connection_change', this.#state.status);
+        if (!isActiveConnection()) {
+          reject(attempt.cancellationError);
+          return;
+        }
+        this._onOpen();
+        if (!isActiveConnection()) {
+          reject(attempt.cancellationError);
+          return;
+        }
+      } catch (error) {
+        reject(error);
+        return;
+      }
       resolve();
     };
 
@@ -244,25 +469,101 @@ export class OpenAIRealtimeWebSocket
     }
 
     ws.addEventListener('error', (error) => {
-      this._onError(error);
-      this.#state = {
-        status: 'disconnected',
-        websocket: undefined,
-      };
-      this.emit('connection_change', this.#state.status);
-      reject(error);
-    });
-
-    ws.addEventListener('message', (message) => {
-      this._onMessage(message);
-      const { data: parsed, isGeneric } = parseRealtimeEvent(message);
-      if (!parsed || isGeneric) {
+      if (this.#state.websocket !== ws) {
         return;
       }
 
+      reject(error);
+      this.#releaseConnectionAttempt(attempt);
+      this.#reportError(error);
+      try {
+        this.#closeWebSocket(ws);
+      } catch (cleanupError) {
+        this.#reportError(cleanupError);
+      }
+    });
+
+    ws.addEventListener('message', (message) => {
+      if (this.#state.websocket !== ws) {
+        return;
+      }
+
+      const { data: parsed } = parseRealtimeEvent(message);
+      // Session listeners can interrupt synchronously from agent_start or agent_end.
+      if (parsed?.type === 'response.created') {
+        this.#responseCreateSequencer.markResponseCreated();
+        const { id, audio } = parsed.response;
+        // An untargeted response.cancel belongs to the default conversation.
+        if (parsed.response.conversation_id !== null) {
+          this.#defaultResponseId = id;
+        }
+        if (id) {
+          this.#responseAudio.set(id, {
+            format:
+              audio?.output?.format ??
+              this._rawSessionConfig?.audio?.output?.format,
+            interrupted: false,
+          });
+        }
+      } else if (parsed?.type === 'response.done') {
+        this.#responseCreateSequencer.markResponseDone();
+        const { id } = parsed.response;
+        if (id) {
+          this.#responseAudio.delete(id);
+        }
+        if (this.#defaultResponseId === id) {
+          this.#defaultResponseId = undefined;
+        }
+      }
+
+      if (parsed?.type === 'response.output_audio.done') {
+        const playback = this.#currentPlayback;
+        this.#dispatchPlaybackEvent(
+          'audio_done',
+          // An adapter can discard a frame before the session hears it.
+          (playing = playback) =>
+            this.#state.websocket === ws &&
+            this.#currentPlayback === playback &&
+            (!playing || samePlaybackPart(playing, parsed)),
+          () => this._onMessage(message),
+        );
+        return;
+      }
+
+      // A raw listener can interrupt and finish this response before delivery.
+      const delta =
+        parsed?.type === 'response.output_audio.delta' ? parsed : undefined;
+      const responseAudio = delta && this.#responseAudio.get(delta.response_id);
+      const pending =
+        delta && samePlaybackPart(this.#currentPlayback, delta)
+          ? this.#currentPlayback
+          : undefined;
+      if (pending) pending.undeliveredDeltas++;
+      this._onMessage(message);
+      if (this.#state.websocket !== ws || !parsed) {
+        return;
+      }
+
+      if (parsed.type === 'error') {
+        this.#responseCreateSequencer.handleResponseCreateError(parsed);
+      }
+
       if (parsed.type === 'response.output_audio.delta') {
-        this.#currentAudioContentIndex = parsed.content_index;
-        this.#currentItemId = parsed.item_id;
+        if (responseAudio?.interrupted) return;
+        let playback = this.#currentPlayback;
+        if (!playback || !samePlaybackPart(playback, parsed)) {
+          this.#resetAudioPlaybackState();
+          playback = {
+            response_id: parsed.response_id,
+            item_id: parsed.item_id,
+            content_index: parsed.content_index,
+            interrupting: false,
+            generationDone: false,
+            undeliveredDeltas: 0,
+          };
+          this.#currentPlayback = playback;
+        }
+        if (playback !== pending) playback.undeliveredDeltas++;
         if (this._firstAudioTimestamp === undefined) {
           // If the response start timestamp is not set, we set it to the current time.
           // This is used to calculate the elapsed time for interruption.
@@ -271,52 +572,45 @@ export class OpenAIRealtimeWebSocket
         }
 
         const buff = base64ToArrayBuffer(parsed.delta);
-        // calculate the audio length in milliseconds
-        // GA format: session.audio.output.format supports structured { type: "audio/pcm", rate } or "audio/pcmu" etc.
-        const fmt = this._rawSessionConfig?.audio?.output?.format;
-        if (fmt && typeof fmt === 'object') {
-          // Structured format
-          const t = fmt.type as string;
-          if (t === 'audio/pcmu' || t === 'audio/pcma') {
-            // 8kHz, 1 byte per sample
-            this._audioLengthMs += buff.byteLength / 8;
-          } else if (t === 'audio/pcm') {
-            const rate = (fmt as any).rate ?? 24000;
-            // bytes -> samples (2 bytes per sample) -> ms
-            this._audioLengthMs += (buff.byteLength / 2 / rate) * 1000;
-          } else {
-            // Fallback assumption similar to legacy
-            this._audioLengthMs += buff.byteLength / 24 / 2;
-          }
-        } else if (typeof fmt === 'string') {
-          if (fmt.startsWith('g711_')) {
-            this._audioLengthMs += buff.byteLength / 8;
-          } else {
-            // Assume 24kHz PCM16
-            this._audioLengthMs += buff.byteLength / 24 / 2;
-          }
-        } else {
-          // Default to 24kHz PCM16 behavior if unspecified
-          this._audioLengthMs += buff.byteLength / 24 / 2;
-        }
-
+        const format =
+          responseAudio?.format ??
+          this._rawSessionConfig?.audio?.output?.format;
+        const duration = audioDurationMs(buff.byteLength, format);
         const audioEvent: TransportLayerAudio = {
           type: 'audio',
           data: buff,
           responseId: parsed.response_id,
         };
-        this._onAudio(audioEvent);
+        // Standalone transports deliver here. A session first runs audio_start
+        // and can still discard the frame before the player receives it.
+        let delivered = false;
+        const deliver = () => {
+          if (delivered || this.#currentPlayback !== playback) return;
+          delivered = true;
+          playback.undeliveredDeltas--;
+          this._audioLengthMs += duration;
+        };
+        const frame = {
+          part: playback,
+          interrupted: false,
+          isCurrent: () =>
+            this.#currentPlayback === playback && !responseAudio?.interrupted,
+          deliver,
+        };
+        if (!this.#playbackEvents.sessionAttached) deliver();
+        this.#dispatchPlaybackEvent('audio', frame, () =>
+          this._onAudio(audioEvent),
+        );
+        // A custom _onAudio can play the buffer without emitting a session event.
+        if (!delivered && !frame.interrupted && frame.isCurrent()) deliver();
       } else if (parsed.type === 'input_audio_buffer.speech_started') {
         const automaticResponseCancellationEnabled =
           (this._rawSessionConfig as any)?.audio?.input?.turn_detection
             ?.interrupt_response ?? false;
         this.interrupt(!automaticResponseCancellationEnabled);
-      } else if (parsed.type === 'response.created') {
-        this.#ongoingResponse = true;
-      } else if (parsed.type === 'response.done') {
-        this.#ongoingResponse = false;
       } else if (parsed.type === 'session.created') {
-        this._tracingConfig = parsed.session.tracing;
+        this._tracingConfig =
+          'tracing' in parsed.session ? (parsed.session.tracing ?? null) : null;
         // Trying to turn on tracing after the session is created
         const tracingConfig =
           typeof sessionConfig.tracing === 'undefined'
@@ -327,43 +621,132 @@ export class OpenAIRealtimeWebSocket
     });
 
     ws.addEventListener('close', () => {
-      this.#state = {
-        status: 'disconnected',
-        websocket: undefined,
-      };
-      this.emit('connection_change', this.#state.status);
-      this._onClose();
+      if (this.#state.websocket !== ws) {
+        return;
+      }
+
+      const closedBeforeOpen = this.#state.status === 'connecting';
+      if (closedBeforeOpen) {
+        reject(new Error('WebSocket closed before the connection was ready.'));
+      }
+      this.#releaseConnectionAttempt(attempt);
+      try {
+        this.#transitionToDisconnected(ws);
+      } catch (cleanupError) {
+        this.#reportError(cleanupError);
+      }
     });
   }
 
   async connect(options: RealtimeTransportLayerConnectOptions) {
-    const model = options.model ?? this.currentModel;
-    this.currentModel = model;
-    this.#apiKey = await this._getApiKey(options);
-    const callId = options.callId;
-    let url: string;
-    if (options.url) {
-      url = options.url;
-      this.#defaultUrl = options.url;
-    } else if (callId) {
-      url = `wss://api.openai.com/v1/realtime?call_id=${callId}`;
-    } else if (this.#defaultUrl) {
-      url = this.#defaultUrl;
-    } else {
-      url = `wss://api.openai.com/v1/realtime?model=${this.currentModel}`;
+    if (this.#connectionAttempt || this.#state.status !== 'disconnected') {
+      throw new UserError('WebSocket is already connected or connecting.');
     }
-    this.#url = url;
 
-    const sessionConfig: Partial<RealtimeSessionConfig> = {
-      ...(options.initialSessionConfig || {}),
-      model: this.currentModel,
+    let rejectCancellation!: (reason?: unknown) => void;
+    const cancellation = new Promise<never>((_resolve, reject) => {
+      rejectCancellation = reject;
+    });
+    const attempt: WebSocketConnectionAttempt = {
+      previousModel: this.currentModel,
+      previousApiKey: this.#apiKey,
+      previousUrl: this.#url,
+      previousDefaultUrl: this.#defaultUrl,
+      cancellationError: new Error(
+        'WebSocket connection was closed before setup completed.',
+      ),
+      failureSelected: false,
+      rejectCancellation,
+    };
+    this.#connectionAttempt = attempt;
+
+    const prepareConnection = async () => {
+      try {
+        const model = options.model ?? this.currentModel;
+        this.currentModel = model;
+        const apiKey = await this._getApiKey(options);
+        if (this.#connectionAttempt !== attempt) {
+          throw this.#getConnectionFailure(attempt);
+        }
+        this.#apiKey = apiKey;
+
+        const callId = options.callId;
+        let url: string;
+        if (options.url) {
+          url = options.url;
+          this.#defaultUrl = options.url;
+        } else if (callId) {
+          url = `wss://api.openai.com/v1/realtime?call_id=${callId}`;
+        } else if (this.#defaultUrl) {
+          url = this.#defaultUrl;
+        } else {
+          url = `wss://api.openai.com/v1/realtime?model=${this.currentModel}`;
+        }
+        this.#url = url;
+
+        const sessionConfig: Partial<RealtimeSessionConfig> = {
+          ...(options.initialSessionConfig || {}),
+          model: this.currentModel,
+        };
+
+        await new Promise<void>((resolve, reject) => {
+          const resolveSetup = () => {
+            if (attempt.rejectSetup === rejectSetup) {
+              attempt.rejectSetup = undefined;
+            }
+            resolve();
+          };
+          const rejectSetup = (reason?: unknown) => {
+            this.#selectConnectionFailure(attempt, reason);
+            if (attempt.rejectSetup === rejectSetup) {
+              attempt.rejectSetup = undefined;
+            }
+            reject(reason);
+          };
+          attempt.rejectSetup = rejectSetup;
+          this.#setupWebSocket(
+            resolveSetup,
+            rejectSetup,
+            sessionConfig,
+            attempt,
+          ).catch(rejectSetup);
+        });
+
+        if (
+          this.#connectionAttempt !== attempt ||
+          this.#state.status !== 'connected'
+        ) {
+          throw this.#getConnectionFailure(attempt);
+        }
+        await this.updateSessionConfig(sessionConfig);
+        if (
+          this.#connectionAttempt !== attempt ||
+          this.#state.status !== 'connected'
+        ) {
+          throw this.#getConnectionFailure(attempt);
+        }
+      } catch (error) {
+        this.#selectConnectionFailure(attempt, error);
+        if (this.#connectionAttempt === attempt) {
+          const websocket = this.#state.websocket;
+          this.#releaseConnectionAttempt(attempt);
+          try {
+            this.#closeWebSocket(websocket);
+          } catch (cleanupError) {
+            this.#reportError(cleanupError);
+          }
+        }
+        throw this.#getConnectionFailure(attempt);
+      }
     };
 
-    await new Promise<void>((resolve, reject) => {
-      this.#setupWebSocket(resolve, reject, sessionConfig).catch(reject);
-    });
-
-    await this.updateSessionConfig(sessionConfig);
+    try {
+      await Promise.race([prepareConnection(), cancellation]);
+    } finally {
+      if (this.#connectionAttempt === attempt) {
+        this.#connectionAttempt = undefined;
+      }
+    }
   }
 
   /**
@@ -373,12 +756,31 @@ export class OpenAIRealtimeWebSocket
    * @param event - The event to send.
    */
   sendEvent(event: RealtimeClientMessage): void {
-    if (!this.#state.websocket) {
-      throw new Error(
-        'WebSocket is not connected. Make sure you call `connect()` before sending events.',
-      );
+    this.#assertConnected();
+
+    if (event.type === 'response.create') {
+      this.#responseCreateSequencer.requestResponseCreate(event, {
+        manual: true,
+      });
+      return;
     }
-    this.#state.websocket.send(JSON.stringify(event));
+
+    if (event.type === 'response.cancel') {
+      this.#responseCreateSequencer.beginCancelResponse();
+    }
+
+    this.#sendEventNow(event);
+  }
+
+  override requestResponse(response?: Record<string, any>): void {
+    this.#assertConnected();
+    this.#responseCreateSequencer.requestResponseCreate(
+      {
+        type: 'response.create',
+        ...(response ? { response } : {}),
+      },
+      { manual: response !== undefined },
+    );
   }
 
   /**
@@ -387,11 +789,16 @@ export class OpenAIRealtimeWebSocket
    * This will also reset any internal connection tracking used for interruption handling.
    */
   close() {
-    this.#state.websocket?.close();
-    this.#currentItemId = undefined;
-    this._firstAudioTimestamp = undefined;
-    this._audioLengthMs = 0;
-    this.#currentAudioContentIndex = undefined;
+    const attempt = this.#connectionAttempt;
+    if (attempt) {
+      const failure = this.#getConnectionFailure(attempt);
+      this.#releaseConnectionAttempt(attempt);
+      attempt.rejectSetup?.(failure);
+      attempt.rejectCancellation(failure);
+    }
+
+    const websocket = this.#state.websocket;
+    this.#closeWebSocket(websocket);
   }
 
   /**
@@ -421,12 +828,10 @@ export class OpenAIRealtimeWebSocket
    *  response that the model is currently generating.
    */
   _cancelResponse() {
-    // cancel the ongoing response
-    if (this.#ongoingResponse) {
-      this.sendEvent({
+    if (this.#responseCreateSequencer.beginCancelResponse()) {
+      this.#sendEventNow({
         type: 'response.cancel',
       });
-      this.#ongoingResponse = false;
     }
   }
 
@@ -444,21 +849,34 @@ export class OpenAIRealtimeWebSocket
       return;
     }
 
-    // immediately emit this event so the client can stop playing audio
+    // A synchronous listener can start new playback or close this connection.
+    const websocket = this.#state.websocket;
+    const playback = this.#currentPlayback;
+    const length = this._audioLengthMs ?? Number.POSITIVE_INFINITY;
+
     if (cancelOngoingResponse) {
       this._cancelResponse();
     }
-
-    const length = this._audioLengthMs ?? Number.POSITIVE_INFINITY;
-    // audio_end_ms must be an integer
-    const audio_end_ms = Math.max(0, Math.floor(Math.min(elapsedTime, length)));
-
-    this.emit('audio_interrupted');
+    if (this.#currentPlayback === playback) {
+      this.#dispatchPlaybackEvent(
+        'audio_interrupted',
+        () => this.#currentPlayback === playback,
+        () => this.emit('audio_interrupted'),
+      );
+    }
+    // Only the player knows its buffer. Preserve the transcript if playback appears complete.
+    const fullyPlayed =
+      playback?.generationDone &&
+      playback.undeliveredDeltas === 0 &&
+      elapsedTime >= length;
+    if (fullyPlayed || this.#state.websocket !== websocket) {
+      return;
+    }
     this.sendEvent({
       type: 'conversation.item.truncate',
-      item_id: this.#currentItemId,
-      content_index: this.#currentAudioContentIndex,
-      audio_end_ms,
+      item_id: playback?.item_id,
+      content_index: playback?.content_index,
+      audio_end_ms: Math.max(0, Math.floor(Math.min(elapsedTime, length))),
     });
   }
 
@@ -470,17 +888,63 @@ export class OpenAIRealtimeWebSocket
    * You can also call this method directly if you want to interrupt the conversation for example
    * based on an event in the client.
    */
-  interrupt(cancelOngoingResponse: boolean = true) {
-    if (!this.#currentItemId || typeof this._firstAudioTimestamp !== 'number') {
+  interrupt(cancelOngoingResponse?: boolean) {
+    const playback = this.#currentPlayback;
+    const manual = cancelOngoingResponse === undefined;
+    if (manual) {
+      // The response being cancelled and the audio being truncated can differ.
+      const active =
+        this.#defaultResponseId ??
+        (this.#responseAudio.size === 1
+          ? this.#responseAudio.keys().next().value
+          : undefined);
+      for (const id of [active, playback?.response_id]) {
+        const audio = id && this.#responseAudio.get(id);
+        if (audio) {
+          audio.interrupted = true;
+        }
+      }
+    }
+    if (
+      !playback?.item_id ||
+      playback.interrupting ||
+      typeof this._firstAudioTimestamp !== 'number'
+    ) {
+      // A manual stop also cancels generation before audio starts. VAD supplies its own policy.
+      if (manual) {
+        this._cancelResponse();
+      }
       return;
     }
 
     const elapsedTime = Date.now() - this._firstAudioTimestamp;
 
     if (elapsedTime >= 0) {
-      this._interrupt(elapsedTime, cancelOngoingResponse);
+      // Prevent recursive stops but leave the original playback retryable on failure.
+      playback.interrupting = true;
+      try {
+        this._interrupt(elapsedTime, cancelOngoingResponse ?? true);
+      } finally {
+        playback.interrupting = false;
+      }
     }
 
-    this.#resetAudioPlaybackState();
+    // A custom _interrupt can replace the base hook or start different playback.
+    if (this.#currentPlayback === playback) {
+      this.#resetAudioPlaybackState();
+    }
+  }
+
+  #assertConnected(): void {
+    if (!this.#state.websocket) {
+      throw new Error(
+        'WebSocket is not connected. Make sure you call `connect()` before sending events.',
+      );
+    }
+  }
+
+  #sendEventNow(event: RealtimeClientMessage): void {
+    this.#assertConnected();
+    this.#state.websocket!.send(JSON.stringify(event));
   }
 }

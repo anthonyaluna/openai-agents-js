@@ -18,7 +18,6 @@ import { execa } from 'execa';
  *   node scripts/run-example-starts.mjs --include-external       # include scripts needing extra services
  *   node scripts/run-example-starts.mjs --fail-fast              # stop after first failure
  *   node scripts/run-example-starts.mjs --print-auto-skip        # show the auto-skip list and exit
- *   node scripts/run-example-starts.mjs --collect <main_log> [--output <path>]  # generate rerun list from a main log
  *
  * Via package.json:
  *   pnpm examples:start-all --dry-run
@@ -42,6 +41,7 @@ export const EXTERNAL_COMMAND_KEYWORDS = [
   'dapr',
   'playwright',
 ];
+export const EXTERNAL_STARTS = new Set(['ai-sdk:start']);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -54,31 +54,82 @@ export const DEFAULT_INTERACTIVE_INPUTS = new Map([
   ['agent-patterns:start:deterministic', 'A short sci-fi story\n'],
   ['agent-patterns:start:llm-as-a-judge', 'A detective story\n'],
   ['agent-patterns:start:parallelization', 'Good morning\n'],
-  // routing loops; leave interactive by hand
+  ['agent-patterns:start:routing', 'Hola\nexit\n'],
   ['basic:start:chat', 'exit()\n'],
   ['basic:start:previous-response-id', 'n\n'],
-  ['customer-service:start', 'What are your store hours?\nexit\n'],
+  ['customer-service:start', 'Do you have wifi?\nexit\n'],
   ['financial-research-agent:start', 'AAPL latest earnings summary\n'],
   ['research-bot:start', 'Impact of electric vehicles on the grid\n'],
   ['handoffs:start:is-enabled', '2\nHello\n'],
   ['memory:start:file', 'n\n'],
   ['memory:start:memory', 'n\n'],
   ['memory:start:oai', 'n\n'],
+  ['memory:start:prisma', 'n\n'],
+  ['mcp:start:hosted-mcp-human-in-the-loop', 'y\n'],
   ['mcp:start:tool-filter', 'n\n'],
 ]);
 
+export const EXCLUDED_STARTS = new Set([
+  // This microphone demo needs manual browser interaction and a long-lived server.
+  'live:start',
+  // This Expo development-client app requires a native build and an interactive simulator or device.
+  'realtime-react-native:start',
+  // The documented entrypoint for this example is `dev`; `next start` is only for a built app server.
+  'realtime-next:start',
+  // This server is intended for manual browser-driven demo flows, not unattended batch validation.
+  'ai-sdk-ui:start',
+  // This example binds the default Next.js production port and conflicts with other `next start` demos in parallel auto-runs.
+  'nextjs:start',
+  // This example is a long-lived webhook server used for manual telephony demo flows.
+  'realtime-twilio:start',
+  // This example needs external webhook wiring and a Twilio-compatible webhook secret, so it is not suitable for batch auto-runs.
+  'realtime-twilio-sip:start',
+]);
+
+const CONDITIONAL_AUTO_SKIP_RULES = [
+  {
+    name: 'connectors:start',
+    requiredEnv: ['GOOGLE_CALENDAR_AUTHORIZATION'],
+    reason: 'missing GOOGLE_CALENDAR_AUTHORIZATION',
+  },
+];
+
+export const CODEX_SANDBOX_AUTO_SKIP = new Map([
+  [
+    'agent-patterns:start:hosted-multi-agent',
+    "Codex sandbox does not support this example's WebSocket connection",
+  ],
+  [
+    'sandbox:start:e2b',
+    'Codex sandbox blocks this external sandbox provider connection',
+  ],
+  [
+    'tools:start:computer-use',
+    'Codex sandbox blocks the local Playwright browser process',
+  ],
+  [
+    'tools:start:computer-use-hitl',
+    'Codex sandbox blocks the local Playwright browser process',
+  ],
+]);
+
 export const DEFAULT_AUTO_SKIP = [
+  // Host shell commands require an operator to review every command batch.
+  'tools:start:shell',
+  'tools:start:local-shell',
   // Tends to loop multiple times and produce very long output; skip in auto runs.
   'agent-patterns:start:llm-as-a-judge',
-  // Endless readline loop; not meaningful in auto mode.
-  'agent-patterns:start:routing',
-  // readline close issues / interactive loop
-  'customer-service:start',
   // Requires external connector auth not available in auto runs.
   'connectors:start',
-  // Approval-prompt examples that still need manual input.
+  // Approval-prompt example that still needs manual input.
   'mcp:start:hosted-mcp-on-approval',
-  'mcp:start:hosted-mcp-human-in-the-loop',
+  // This remote worker can return an HTML provider restriction instead of the API response.
+  'sandbox:start:cloudflare',
+  // Temporarily disabled due to the credential issues.
+  'sandbox:start:vercel',
+  // Depends on a local Codex binary that macOS may quarantine or remove.
+  'tools:start:codex',
+  'tools:start:codex-same-thread',
 ];
 
 const EXPECTED_FAILURE_PATTERNS = [
@@ -99,6 +150,13 @@ const EXPECTED_FAILURE_PATTERNS = [
     reason: 'Custom provider sample needs EXAMPLE_* envs.',
   },
 ];
+
+const TRANSIENT_PNPM_WORKSPACE_STATE_PATTERNS = [
+  /Unexpected end of JSON input/i,
+  /loadWorkspaceState/i,
+];
+
+const SERIALIZED_EXAMPLE_STARTS = new Set(['sandbox:start:memory-generation']);
 
 const parseArgs = (args) => {
   let dryRun = false;
@@ -121,9 +179,6 @@ const parseArgs = (args) => {
   const defaultInteractiveMode = envInteractiveMode ?? 'auto';
 
   let printAutoSkip = false;
-  let collectLog = null;
-  let collectOutput = null;
-
   let includeServer = defaultIncludeServer;
   let includeInteractive = defaultIncludeInteractive;
   let includeAudio = defaultIncludeAudio;
@@ -185,18 +240,6 @@ const parseArgs = (args) => {
       continue;
     }
 
-    if (arg === '--collect') {
-      collectLog = args[index + 1] ?? null;
-      index += 1;
-      continue;
-    }
-
-    if (arg === '--output') {
-      collectOutput = args[index + 1] ?? null;
-      index += 1;
-      continue;
-    }
-
     console.warn(`Ignoring unknown argument: ${arg}`);
   }
 
@@ -211,8 +254,6 @@ const parseArgs = (args) => {
     failFast,
     verbose,
     printAutoSkip,
-    collectLog,
-    collectOutput,
   };
 };
 
@@ -302,85 +343,38 @@ export const loadAutoSkip = () => {
   return new Set(DEFAULT_AUTO_SKIP);
 };
 
-const detectTagsFromName = (name) => {
-  const lower = name.toLowerCase();
-  const tags = new Set();
-  if (
-    SERVER_COMMAND_KEYWORDS.some((keyword) => lower.includes(keyword)) ||
-    SERVER_PATH_KEYWORDS.some((keyword) => lower.includes(keyword))
-  ) {
-    tags.add('server');
-  }
-  if (AUDIO_PATH_KEYWORDS.some((keyword) => lower.includes(keyword))) {
-    tags.add('audio');
-  }
-  if (EXTERNAL_COMMAND_KEYWORDS.some((keyword) => lower.includes(keyword))) {
-    tags.add('external');
-  }
-  return tags;
-};
+const getStartName = (startOrName) =>
+  typeof startOrName === 'string'
+    ? startOrName
+    : `${startOrName.packageName}:${startOrName.scriptName}`;
 
-export const collectRerunFromLog = ({
-  logPath,
-  includeServer = false,
-  includeAudio = false,
-  includeExternal = false,
-  autoSkipSet = loadAutoSkip(),
-}) => {
-  if (!logPath) {
-    throw new Error('logPath is required for collectRerunFromLog');
-  }
-  const tableRow = /^(passed|failed|skipped|unknown)\s+([^\s]+)/;
-  const entries = {};
-  const lines = readFileSync(logPath, 'utf-8').split(/\r?\n/);
+const isExcludedStart = (startOrName) =>
+  EXCLUDED_STARTS.has(getStartName(startOrName));
 
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const m = tableRow.exec(trimmed);
-    if (m) {
-      let [, status, name] = m;
-      if (name.includes('…')) {
-        const prefix = name.split('…', 1)[0];
-        for (const existing of Object.keys(entries)) {
-          if (existing.startsWith(prefix)) {
-            name = existing;
-            break;
-          }
-        }
-      }
-      entries[name] = status;
-      continue;
-    }
-    const skip = /^↷ Skipping ([^ ]+)/.exec(trimmed);
-    if (skip) {
-      entries[skip[1]] = 'skipped';
-      continue;
-    }
-    const fail = /!! ([^ ]+) exited with (\d+)/.exec(trimmed);
-    if (fail) {
-      entries[fail[1]] = `failed:${fail[2]}`;
+export const getConditionalAutoSkipReason = (
+  startOrName,
+  environment = process.env,
+) => {
+  const name = getStartName(startOrName);
+
+  if (environment.CODEX_SANDBOX?.trim()) {
+    const codexSandboxReason = CODEX_SANDBOX_AUTO_SKIP.get(name);
+    if (codexSandboxReason) {
+      return codexSandboxReason;
     }
   }
 
-  const allowedByFlags = (name) => {
-    const tags = detectTagsFromName(name);
-    if (tags.has('server') && !includeServer) return false;
-    if (tags.has('audio') && !includeAudio) return false;
-    if (tags.has('external') && !includeExternal) return false;
-    return true;
-  };
+  const rule = CONDITIONAL_AUTO_SKIP_RULES.find((entry) => entry.name === name);
+  if (!rule) {
+    return null;
+  }
 
-  return [...Object.entries(entries)]
-    .filter(
-      ([name, status]) =>
-        status !== 'passed' &&
-        status !== 'pending' &&
-        !autoSkipSet.has(name) &&
-        (!status.startsWith('skipped') || allowedByFlags(name)),
-    )
-    .map(([name]) => name)
-    .sort((a, b) => a.localeCompare(b));
+  const missingEnv = rule.requiredEnv.find((key) => {
+    const value = environment[key];
+    return typeof value !== 'string' || value.trim().length === 0;
+  });
+
+  return missingEnv ? rule.reason : null;
 };
 
 const matchesFilter = (start, filter) => {
@@ -416,6 +410,7 @@ const detectTags = (start) => {
   }
 
   if (
+    EXTERNAL_STARTS.has(getStartName(start)) ||
     EXTERNAL_COMMAND_KEYWORDS.some((keyword) => commandLower.includes(keyword))
   ) {
     tags.add('external');
@@ -481,6 +476,10 @@ const collectStartScripts = async (filter) => {
         command: String(command),
       };
 
+      if (isExcludedStart(start)) {
+        continue;
+      }
+
       if (matchesFilter(start, filter)) {
         starts.push({ ...start, tags: detectTags(start) });
       }
@@ -526,6 +525,24 @@ const validateLog = async ({ start, logFile, exitCode }) => {
   }
 
   return { status: 'unexpected', reason: 'exit-nonzero-no-match' };
+};
+
+const shouldRetryTransientPnpmFailure = async ({ exitCode, logFile }) => {
+  if (exitCode === 0 || !logFile) {
+    return false;
+  }
+
+  let logText = '';
+  try {
+    logText = await fs.readFile(logFile, 'utf-8');
+  } catch {
+    return false;
+  }
+
+  // pnpm occasionally reads a partially-written workspace state file under parallel example starts.
+  return TRANSIENT_PNPM_WORKSPACE_STATE_PATTERNS.every((pattern) =>
+    pattern.test(logText),
+  );
 };
 
 const shouldSkip = (tags, overrides) => {
@@ -597,6 +614,26 @@ const runStarts = async (
     return start;
   };
 
+  let serializedStartTail = Promise.resolve();
+  const acquireSerializedStart = async (start) => {
+    const name = `${start.packageName}:${start.scriptName}`;
+    if (!SERIALIZED_EXAMPLE_STARTS.has(name)) {
+      return () => {};
+    }
+
+    const previous = serializedStartTail;
+    let release = () => {};
+    serializedStartTail = new Promise((resolve) => {
+      release = resolve;
+    });
+
+    await previous;
+    console.log(
+      `   [serialized] ${name} runs one at a time to avoid shared sandbox memory generation conflicts.`,
+    );
+    return release;
+  };
+
   const worker = async () => {
     while (true) {
       const start = next();
@@ -607,9 +644,12 @@ const runStarts = async (
       const tagLabel =
         verbose && start.tags.size ? ` ${formatTags(start.tags)}` : '';
 
+      const conditionalAutoSkipReason =
+        interactiveMode === 'auto' ? getConditionalAutoSkipReason(start) : null;
       const autoSkip =
         interactiveMode === 'auto' &&
-        autoSkipSet.has(`${start.packageName}:${start.scriptName}`);
+        (autoSkipSet.has(`${start.packageName}:${start.scriptName}`) ||
+          conditionalAutoSkipReason !== null);
 
       if (skip) {
         const reasonLabel = reasons.size
@@ -626,11 +666,18 @@ const runStarts = async (
 
       if (autoSkip) {
         const relativeDir = path.relative(rootDir, start.dir) || '.';
+        const reasonLabel = conditionalAutoSkipReason
+          ? ` (${conditionalAutoSkipReason})`
+          : ' (auto-skip list)';
         console.log(
-          `\n↷ Skipping ${start.packageName}:${start.scriptName}${tagLabel} (auto-skip list). pnpm -C ${relativeDir} run ${start.scriptName}`,
+          `\n↷ Skipping ${start.packageName}:${start.scriptName}${tagLabel}${reasonLabel}. pnpm -C ${relativeDir} run ${start.scriptName}`,
         );
         skipped += 1;
-        results.push({ start, status: 'skipped', reason: 'auto-skip' });
+        results.push({
+          start,
+          status: 'skipped',
+          reason: conditionalAutoSkipReason ?? 'auto-skip',
+        });
         continue;
       }
 
@@ -644,135 +691,188 @@ const runStarts = async (
         continue;
       }
 
-      let logFile;
-      let logStream;
-      const flushLogStream = () =>
-        new Promise((resolve) => {
-          if (!logStream) {
-            resolve();
-            return;
-          }
-          if (logStream.closed) {
-            resolve();
-            return;
-          }
-          logStream.end(() => resolve());
-        });
+      const releaseSerializedStart = await acquireSerializedStart(start);
       try {
-        const key = `${start.packageName}:${start.scriptName}`;
-        const dirKey = `${path.basename(start.dir)}:${start.scriptName}`;
-        const resolvedAutoInput =
-          DEFAULT_INTERACTIVE_INPUTS.get(key) ??
-          DEFAULT_INTERACTIVE_INPUTS.get(dirKey) ??
-          process.env.EXAMPLES_INTERACTIVE_DEFAULT_INPUT;
-        const autoInput =
-          interactiveMode === 'auto' && resolvedAutoInput
-            ? resolvedAutoInput
-            : undefined;
-
-        if (interactiveMode === 'auto') {
-          const label =
-            autoInput && start.tags.has('interactive')
-              ? '[auto-input enabled]'
-              : start.tags.has('interactive')
-                ? '[interactive: no auto-input configured]'
-                : autoInput
-                  ? '[auto-input enabled]'
-                  : '[auto-input not found for this script]';
-          console.log(`   ${label}`);
-        }
-
-        const timeout =
-          start.packageName === 'financial-research-agent'
-            ? 600_000
-            : start.scriptName.includes('computer-use')
-              ? 600_000
-              : baseTimeoutMs;
-
-        const childEnv = { ...process.env };
-        if (interactiveMode === 'auto' && start.tags.has('interactive')) {
-          childEnv.AUTO_APPROVE_HITL =
-            childEnv.AUTO_APPROVE_HITL ?? (autoInput ? '1' : '1');
-        }
-        if (start.scriptName.includes('apply-patch')) {
-          childEnv.APPLY_PATCH_AUTO_APPROVE =
-            childEnv.APPLY_PATCH_AUTO_APPROVE ?? '1';
-        }
-        if (start.scriptName.includes('shell')) {
-          childEnv.SHELL_AUTO_APPROVE =
-            childEnv.SHELL_AUTO_APPROVE ?? childEnv.AUTO_APPROVE_HITL ?? '1';
-        }
-        if (start.packageName === 'mcp') {
-          childEnv.AUTO_APPROVE_MCP =
-            childEnv.AUTO_APPROVE_MCP ?? childEnv.AUTO_APPROVE_HITL ?? '1';
-        }
-
-        logFile = path.join(
-          logsDir,
-          `${start.packageName.replace(/[^\w.-]/g, '_')}__${start.scriptName.replace(/[^\w.-]/g, '_')}.log`,
-        );
-        // Truncate per-script log on each run so only the latest execution remains.
-        logStream = createWriteStream(logFile, { flags: 'w' });
-        console.log(`   log: ${path.relative(rootDir, logFile)}`);
-
-        const child = execa(
-          'pnpm',
-          ['-C', start.dir, 'run', start.scriptName],
-          {
-            stdio: 'pipe',
-            input: autoInput,
-            env: childEnv,
-            timeout,
-          },
-        );
-        if (child.stdout) {
-          child.stdout.pipe(logStream);
-        }
-        if (child.stderr) {
-          child.stderr.pipe(logStream);
-        }
-        running.add(child);
-        try {
-          await child;
-          await flushLogStream();
-          executed += 1;
-          const validation = await validateLog({ start, logFile, exitCode: 0 });
-          if (validation.status === 'unexpected') {
-            unexpected += 1;
-          } else if (validation.status === 'unknown') {
-            validationUnknown += 1;
-          }
-          results.push({
-            start,
-            status: 'passed',
-            logFile,
-            usedAutoInput: Boolean(autoInput),
-            validation,
+        let logFile;
+        let logStream;
+        const flushLogStream = () =>
+          new Promise((resolve) => {
+            if (!logStream) {
+              resolve();
+              return;
+            }
+            if (logStream.closed) {
+              resolve();
+              return;
+            }
+            logStream.end(() => resolve());
           });
-        } finally {
-          running.delete(child);
-          if (logStream && !logStream.closed) {
-            logStream.end();
+        try {
+          const key = `${start.packageName}:${start.scriptName}`;
+          const dirKey = `${path.basename(start.dir)}:${start.scriptName}`;
+          const resolvedAutoInput =
+            DEFAULT_INTERACTIVE_INPUTS.get(key) ??
+            DEFAULT_INTERACTIVE_INPUTS.get(dirKey) ??
+            process.env.EXAMPLES_INTERACTIVE_DEFAULT_INPUT;
+          const autoInput =
+            interactiveMode === 'auto' && resolvedAutoInput
+              ? resolvedAutoInput
+              : undefined;
+
+          if (interactiveMode === 'auto') {
+            const label =
+              autoInput && start.tags.has('interactive')
+                ? '[auto-input enabled]'
+                : start.tags.has('interactive')
+                  ? '[interactive: no auto-input configured]'
+                  : autoInput
+                    ? '[auto-input enabled]'
+                    : '[auto-input not found for this script]';
+            console.log(`   ${label}`);
           }
-        }
-      } catch (error) {
-        failed += 1;
-        const exitCode =
-          typeof error?.exitCode === 'number' ? error.exitCode : 'unknown';
-        console.error(
-          `   !! ${start.packageName}:${start.scriptName} exited with ${exitCode}`,
-        );
-        await flushLogStream();
-        if (exitCode === 0) {
-          const validation = await validateLog({ start, logFile, exitCode: 0 });
-          if (validation.status === 'unexpected') {
+
+          const timeout =
+            start.packageName === 'financial-research-agent'
+              ? 600_000
+              : start.scriptName.includes('computer-use')
+                ? 600_000
+                : baseTimeoutMs;
+
+          const childEnv = { ...process.env };
+          if (interactiveMode === 'auto' && start.tags.has('interactive')) {
+            childEnv.AUTO_APPROVE_HITL =
+              childEnv.AUTO_APPROVE_HITL ?? (autoInput ? '1' : '1');
+          }
+          if (start.scriptName.includes('apply-patch')) {
+            childEnv.APPLY_PATCH_AUTO_APPROVE =
+              childEnv.APPLY_PATCH_AUTO_APPROVE ?? '1';
+          }
+          if (start.packageName === 'mcp') {
+            childEnv.AUTO_APPROVE_MCP =
+              childEnv.AUTO_APPROVE_MCP ?? childEnv.AUTO_APPROVE_HITL ?? '1';
+          }
+
+          logFile = path.join(
+            logsDir,
+            `${start.packageName.replace(/[^\w.-]/g, '_')}__${start.scriptName.replace(/[^\w.-]/g, '_')}.log`,
+          );
+          console.log(`   log: ${path.relative(rootDir, logFile)}`);
+
+          let attempt = 1;
+          while (true) {
+            // Truncate per-script log on each attempt so only the latest execution remains.
+            logStream = createWriteStream(logFile, { flags: 'w' });
+            const child = execa(
+              'pnpm',
+              ['-C', start.dir, 'run', start.scriptName],
+              {
+                stdio: 'pipe',
+                input: autoInput,
+                env: childEnv,
+                timeout,
+              },
+            );
+            if (child.stdout) {
+              child.stdout.pipe(logStream);
+            }
+            if (child.stderr) {
+              child.stderr.pipe(logStream);
+            }
+            running.add(child);
+            try {
+              await child;
+              await flushLogStream();
+              executed += 1;
+              const validation = await validateLog({
+                start,
+                logFile,
+                exitCode: 0,
+              });
+              if (validation.status === 'unexpected') {
+                unexpected += 1;
+              } else if (validation.status === 'unknown') {
+                validationUnknown += 1;
+              }
+              results.push({
+                start,
+                status: 'passed',
+                logFile,
+                usedAutoInput: Boolean(autoInput),
+                validation,
+              });
+              break;
+            } catch (error) {
+              await flushLogStream();
+              const exitCode =
+                typeof error?.exitCode === 'number'
+                  ? error.exitCode
+                  : 'unknown';
+              const shouldRetry =
+                attempt < 2 &&
+                (await shouldRetryTransientPnpmFailure({ exitCode, logFile }));
+              if (shouldRetry) {
+                console.warn(
+                  `   !! ${start.packageName}:${start.scriptName} hit transient pnpm workspace state parsing; retrying once`,
+                );
+                attempt += 1;
+                continue;
+              }
+              throw error;
+            } finally {
+              running.delete(child);
+              if (logStream && !logStream.closed) {
+                logStream.end();
+              }
+            }
+          }
+        } catch (error) {
+          const exitCode =
+            typeof error?.exitCode === 'number' ? error.exitCode : 'unknown';
+          await flushLogStream();
+          if (exitCode === 0) {
+            executed += 1;
+            const validation = await validateLog({
+              start,
+              logFile,
+              exitCode: 0,
+            });
+            if (validation.status === 'unexpected') {
+              unexpected += 1;
+            } else if (validation.status === 'unknown') {
+              validationUnknown += 1;
+            }
+            results.push({
+              start,
+              status: 'passed',
+              logFile,
+              validation,
+              usedAutoInput: Boolean(
+                interactiveMode === 'auto' &&
+                (start.tags.has('interactive') ||
+                  DEFAULT_INTERACTIVE_INPUTS.has(
+                    `${start.packageName}:${start.scriptName}`,
+                  )),
+              ),
+            });
+            continue;
+          }
+          failed += 1;
+          console.error(
+            `   !! ${start.packageName}:${start.scriptName} exited with ${exitCode}`,
+          );
+
+          const validation = await validateLog({ start, logFile, exitCode });
+          if (validation.status === 'expected-failure') {
+            expectedFailures += 1;
+          } else if (validation.status === 'unexpected') {
             unexpected += 1;
           } else if (validation.status === 'unknown') {
             validationUnknown += 1;
           }
           results.push({
             start,
-            status: 'passed',
+            status: 'failed',
+            exitCode,
             logFile,
             validation,
             usedAutoInput: Boolean(
@@ -783,35 +883,13 @@ const runStarts = async (
                 )),
             ),
           });
-          continue;
+          if (failFast) {
+            requestCancel('fail-fast');
+            return;
+          }
         }
-
-        const validation = await validateLog({ start, logFile, exitCode });
-        if (validation.status === 'expected-failure') {
-          expectedFailures += 1;
-        } else if (validation.status === 'unexpected') {
-          unexpected += 1;
-        } else if (validation.status === 'unknown') {
-          validationUnknown += 1;
-        }
-        results.push({
-          start,
-          status: 'failed',
-          exitCode,
-          logFile,
-          validation,
-          usedAutoInput: Boolean(
-            interactiveMode === 'auto' &&
-            (start.tags.has('interactive') ||
-              DEFAULT_INTERACTIVE_INPUTS.has(
-                `${start.packageName}:${start.scriptName}`,
-              )),
-          ),
-        });
-        if (failFast) {
-          requestCancel('fail-fast');
-          return;
-        }
+      } finally {
+        releaseSerializedStart();
       }
       if (cancelled) {
         return;
@@ -910,35 +988,10 @@ const main = async () => {
     failFast,
     verbose,
     printAutoSkip,
-    collectLog,
-    collectOutput,
   } = parseArgs(process.argv.slice(2));
 
   const starts = await collectStartScripts(filter);
   const autoSkipSet = loadAutoSkip();
-
-  if (collectLog) {
-    const resolvedLog = path.isAbsolute(collectLog)
-      ? collectLog
-      : path.resolve(process.cwd(), collectLog);
-    const list = collectRerunFromLog({
-      logPath: resolvedLog,
-      includeServer,
-      includeAudio,
-      includeExternal,
-      autoSkipSet,
-    });
-    if (collectOutput) {
-      const outPath = path.isAbsolute(collectOutput)
-        ? collectOutput
-        : path.resolve(process.cwd(), collectOutput);
-      await fs.writeFile(outPath, list.join('\n'), 'utf-8');
-      console.log(`Wrote ${list.length} entries to ${outPath}`);
-    } else {
-      for (const item of list) console.log(item);
-    }
-    return 0;
-  }
 
   if (printAutoSkip) {
     console.log('Auto-skip list (source: EXAMPLES_AUTO_SKIP or defaults):');

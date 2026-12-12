@@ -1,13 +1,25 @@
+import type OpenAI from 'openai';
 import { describe, it, expect, vi } from 'vitest';
 import { Buffer } from 'node:buffer';
 import {
   getToolChoice,
-  converTool,
+  convertTool,
   getInputItems,
   convertToOutputItem,
 } from '../src/openaiResponsesModel';
+import {
+  getInputItems as converterGetInputItems,
+  convertToOutputItem as converterConvertToOutputItem,
+} from '../src/openaiResponsesConverter';
 import { UserError } from '@openai/agents-core';
 import logger from '../src/logger';
+
+describe('Responses item conversion exports', () => {
+  it('preserves helper identity through the model module', () => {
+    expect(getInputItems).toBe(converterGetInputItems);
+    expect(convertToOutputItem).toBe(converterConvertToOutputItem);
+  });
+});
 
 describe('getToolChoice', () => {
   it('returns default choices', () => {
@@ -29,12 +41,53 @@ describe('getToolChoice', () => {
     });
     expect(getToolChoice('shell')).toEqual({ type: 'shell' });
     expect(getToolChoice('apply_patch')).toEqual({ type: 'apply_patch' });
+    expect(getToolChoice('programmatic_tool_calling')).toEqual({
+      type: 'programmatic_tool_calling',
+    });
   });
 
   it('supports arbitrary function names', () => {
     expect(getToolChoice('my_func')).toEqual({
       type: 'function',
       name: 'my_func',
+    });
+    expect(getToolChoice('computer')).toEqual({
+      type: 'function',
+      name: 'computer',
+    });
+    expect(getToolChoice('computer_use')).toEqual({
+      type: 'function',
+      name: 'computer_use',
+    });
+    expect(getToolChoice('tool_search')).toEqual({
+      type: 'function',
+      name: 'tool_search',
+    });
+  });
+
+  it('normalizes built-in computer tool choices when a local computer tool exists', () => {
+    const tools = [
+      {
+        type: 'computer',
+        name: 'computer_use_preview',
+      },
+    ] as any;
+
+    expect(
+      getToolChoice('computer_use_preview', { tools, model: 'gpt-5.4' }),
+    ).toEqual({
+      type: 'computer',
+    });
+    expect(getToolChoice('computer_use', { tools, model: 'gpt-5.4' })).toEqual({
+      type: 'computer_use',
+    });
+    expect(
+      getToolChoice('computer', {
+        tools,
+        model: 'computer-use-preview',
+      }),
+    ).toEqual({
+      type: 'computer_use_preview',
     });
   });
 
@@ -43,9 +96,44 @@ describe('getToolChoice', () => {
   });
 });
 
-describe('converTool', () => {
+describe('convertTool', () => {
+  it('converts Programmatic Tool Calling tools and eligible metadata', () => {
+    const outputSchema = {
+      type: 'object',
+      properties: { value: { type: 'string' } },
+      required: ['value'],
+      additionalProperties: false,
+    };
+    expect(
+      convertTool({
+        type: 'function',
+        name: 'lookup',
+        description: 'Lookup a value.',
+        parameters: { type: 'object' },
+        strict: true,
+        allowedCallers: ['programmatic'],
+        outputSchema,
+      } as any).tool,
+    ).toEqual({
+      type: 'function',
+      name: 'lookup',
+      description: 'Lookup a value.',
+      parameters: { type: 'object' },
+      strict: true,
+      allowed_callers: ['programmatic'],
+      output_schema: outputSchema,
+    });
+    expect(
+      convertTool({
+        type: 'hosted_tool',
+        name: 'programmatic_tool_calling',
+        providerData: { type: 'programmatic_tool_calling' },
+      } as any).tool,
+    ).toEqual({ type: 'programmatic_tool_calling' });
+  });
+
   it('converts function tools', () => {
-    const t = converTool({
+    const t = convertTool({
       type: 'function',
       name: 'f',
       description: 'd',
@@ -60,12 +148,44 @@ describe('converTool', () => {
     });
   });
 
-  it('converts computer tools', () => {
-    const t = converTool({
-      type: 'computer',
-      environment: 'mac',
-      dimensions: [100, 200],
+  it('converts deferred function tools', () => {
+    const t = convertTool({
+      type: 'function',
+      name: 'f',
+      description: 'd',
+      parameters: {},
+      deferLoading: true,
     } as any);
+    expect(t.tool).toEqual({
+      type: 'function',
+      name: 'f',
+      description: 'd',
+      parameters: {},
+      strict: undefined,
+      defer_loading: true,
+    });
+  });
+
+  it('converts computer tools', () => {
+    const t = convertTool({
+      type: 'computer',
+    } as any);
+    expect(t.tool).toEqual({
+      type: 'computer',
+    });
+  });
+
+  it('converts preview computer tools when requested', () => {
+    const t = convertTool(
+      {
+        type: 'computer',
+        environment: 'mac',
+        dimensions: [100, 200],
+      } as any,
+      {
+        usePreviewComputerTool: true,
+      },
+    );
     expect(t.tool).toEqual({
       type: 'computer_use_preview',
       environment: 'mac',
@@ -74,8 +194,21 @@ describe('converTool', () => {
     });
   });
 
+  it('rejects preview computer tools without display metadata', () => {
+    expect(() =>
+      convertTool(
+        {
+          type: 'computer',
+        } as any,
+        {
+          usePreviewComputerTool: true,
+        },
+      ),
+    ).toThrow('Preview computer tools require environment and dimensions.');
+  });
+
   it('converts shell tools', () => {
-    const t = converTool({ type: 'shell', name: 'shell' } as any);
+    const t = convertTool({ type: 'shell', name: 'shell' } as any);
     expect(t.tool).toEqual({
       type: 'shell',
       environment: { type: 'local' },
@@ -83,7 +216,7 @@ describe('converTool', () => {
   });
 
   it('converts shell tools with custom environment', () => {
-    const t = converTool({
+    const t = convertTool({
       type: 'shell',
       name: 'shell',
       environment: { type: 'container_reference', containerId: 'cont_123' },
@@ -95,7 +228,7 @@ describe('converTool', () => {
   });
 
   it('converts shell container auto environment with camelCase fields', () => {
-    const t = converTool({
+    const t = convertTool({
       type: 'shell',
       name: 'shell',
       environment: {
@@ -143,7 +276,7 @@ describe('converTool', () => {
   });
 
   it('converts shell container auto environment with inline skill payloads', () => {
-    const t = converTool({
+    const t = convertTool({
       type: 'shell',
       name: 'shell',
       environment: {
@@ -191,7 +324,7 @@ describe('converTool', () => {
 
   it('rejects shell environments with snake_case fields', () => {
     expect(() =>
-      converTool({
+      convertTool({
         type: 'shell',
         name: 'shell',
         environment: {
@@ -204,7 +337,7 @@ describe('converTool', () => {
 
   it('throws for invalid local shell skill definitions', () => {
     expect(() =>
-      converTool({
+      convertTool({
         type: 'shell',
         name: 'shell',
         environment: {
@@ -219,7 +352,7 @@ describe('converTool', () => {
 
   it('throws for container_reference without container id', () => {
     expect(() =>
-      converTool({
+      convertTool({
         type: 'shell',
         name: 'shell',
         environment: { type: 'container_reference' },
@@ -229,7 +362,7 @@ describe('converTool', () => {
 
   it('throws for invalid inline shell skill payloads', () => {
     expect(() =>
-      converTool({
+      convertTool({
         type: 'shell',
         name: 'shell',
         environment: {
@@ -253,7 +386,7 @@ describe('converTool', () => {
 
   it('throws for skill_reference payloads that omit skillId', () => {
     expect(() =>
-      converTool({
+      convertTool({
         type: 'shell',
         name: 'shell',
         environment: {
@@ -265,12 +398,12 @@ describe('converTool', () => {
   });
 
   it('converts apply_patch tools', () => {
-    const t = converTool({ type: 'apply_patch', name: 'apply_patch' } as any);
+    const t = convertTool({ type: 'apply_patch', name: 'apply_patch' } as any);
     expect(t.tool).toEqual({ type: 'apply_patch' });
   });
 
   it('converts builtin tools', () => {
-    const web = converTool({
+    const web = convertTool({
       type: 'hosted_tool',
       providerData: {
         type: 'web_search',
@@ -284,7 +417,7 @@ describe('converTool', () => {
       search_context_size: 'low',
     });
 
-    const file = converTool({
+    const file = convertTool({
       type: 'hosted_tool',
       providerData: {
         type: 'file_search',
@@ -302,7 +435,7 @@ describe('converTool', () => {
     });
     expect(file.include).toEqual(['file_search_call.results']);
 
-    const code = converTool({
+    const code = convertTool({
       type: 'hosted_tool',
       providerData: { type: 'code_interpreter', container: 'python' },
     } as any);
@@ -311,7 +444,61 @@ describe('converTool', () => {
       container: 'python',
     });
 
-    const img = converTool({
+    const codeWithOutputs = convertTool({
+      type: 'hosted_tool',
+      providerData: {
+        type: 'code_interpreter',
+        container: 'python',
+        include_outputs: true,
+      },
+    } as any);
+    expect(codeWithOutputs.tool).toEqual({
+      type: 'code_interpreter',
+      container: 'python',
+    });
+    expect(codeWithOutputs.include).toEqual(['code_interpreter_call.outputs']);
+
+    const toolSearch = convertTool({
+      type: 'hosted_tool',
+      providerData: { type: 'tool_search' },
+    } as any);
+    expect(toolSearch.tool).toEqual({
+      type: 'tool_search',
+    });
+
+    const clientToolSearch = convertTool({
+      type: 'hosted_tool',
+      providerData: {
+        type: 'tool_search',
+        execution: 'client',
+        description: 'Search deferred tools locally.',
+        parameters: {
+          type: 'object',
+          properties: {
+            paths: {
+              type: 'array',
+              items: { type: 'string' },
+            },
+          },
+        },
+      },
+    } as any);
+    expect(clientToolSearch.tool).toEqual({
+      type: 'tool_search',
+      execution: 'client',
+      description: 'Search deferred tools locally.',
+      parameters: {
+        type: 'object',
+        properties: {
+          paths: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+        },
+      },
+    });
+
+    const img = convertTool({
       type: 'hosted_tool',
       providerData: { type: 'image_generation', background: 'auto' },
     } as any);
@@ -328,12 +515,14 @@ describe('converTool', () => {
       size: undefined,
     });
 
-    const custom = converTool({
+    const custom = convertTool({
       type: 'hosted_tool',
       providerData: {
         type: 'mcp',
         server_label: 'deepwiki',
         server_url: 'https://mcp.deepwiki.com/mcp',
+        server_description: 'Repository knowledge',
+        defer_loading: true,
         require_approval: 'never',
       },
     } as any);
@@ -342,10 +531,12 @@ describe('converTool', () => {
       type: 'mcp',
       server_label: 'deepwiki',
       server_url: 'https://mcp.deepwiki.com/mcp',
+      server_description: 'Repository knowledge',
+      defer_loading: true,
       require_approval: 'never',
     });
 
-    const always = converTool({
+    const always = convertTool({
       type: 'hosted_tool',
       providerData: {
         type: 'mcp',
@@ -361,7 +552,7 @@ describe('converTool', () => {
       require_approval: 'always',
     });
 
-    const scoped = converTool({
+    const scoped = convertTool({
       type: 'hosted_tool',
       providerData: {
         type: 'mcp',
@@ -384,12 +575,220 @@ describe('converTool', () => {
     });
   });
 
+  it('preserves MCP approval read-only filters when converting tools', () => {
+    const scoped = convertTool({
+      type: 'hosted_tool',
+      providerData: {
+        type: 'mcp',
+        server_label: 'scoped',
+        server_url: 'https://mcp.example.com',
+        require_approval: {
+          never: { tool_names: ['alpha'], read_only: true },
+          always: { read_only: false },
+        },
+      },
+    } as any);
+
+    expect(scoped.tool).toMatchObject({
+      type: 'mcp',
+      server_label: 'scoped',
+      require_approval: {
+        never: { tool_names: ['alpha'], read_only: true },
+        always: { read_only: false },
+      },
+    });
+  });
+
+  it('rejects invalid MCP approval policies before converting tools', () => {
+    expect(() =>
+      convertTool({
+        type: 'hosted_tool',
+        providerData: {
+          type: 'mcp',
+          server_label: 'scoped',
+          server_url: 'https://mcp.example.com',
+          require_approval: {
+            never: { tool_names: ['alpha'] },
+            always: { tool_names: ['alpha'] },
+          },
+        },
+      } as any),
+    ).toThrow(UserError);
+  });
+
+  it('preserves explicit false external web access on web search tools', () => {
+    const web = convertTool({
+      type: 'hosted_tool',
+      providerData: {
+        type: 'web_search',
+        search_context_size: 'medium',
+        external_web_access: false,
+      },
+    } as any);
+    expect(web.tool).toEqual({
+      type: 'web_search',
+      user_location: undefined,
+      filters: undefined,
+      search_context_size: 'medium',
+      external_web_access: false,
+    });
+  });
+
   it('throws on unsupported tool', () => {
-    expect(() => converTool({ type: 'other' } as any)).toThrow();
+    expect(() => convertTool({ type: 'other' } as any)).toThrow();
   });
 });
 
 describe('getInputItems', () => {
+  it.each(['failed', 'incomplete'] as const)(
+    'round-trips SDK-typed code interpreter results with status %s',
+    (status) => {
+      const item = {
+        type: 'code_interpreter_call',
+        id: 'ci_contract',
+        status,
+        code: 'print(1)',
+        container_id: 'container_contract',
+        outputs: [],
+      } satisfies OpenAI.Responses.ResponseCodeInterpreterToolCall;
+      expect(getInputItems(convertToOutputItem([item]))).toEqual([item]);
+    },
+  );
+
+  it.each(['incomplete', 'future_status'])(
+    'preserves web-search status %s even when the installed SDK union is older',
+    (status) => {
+      const item = {
+        type: 'web_search_call',
+        id: 'ws_contract',
+        action: { type: 'search', query: 'test' },
+        status,
+      };
+      // Synthetic wire data can precede the installed SDK's generated types.
+      const output = convertToOutputItem([
+        item as OpenAI.Responses.ResponseFunctionWebSearch,
+      ]);
+      expect(getInputItems(output)).toEqual([item]);
+    },
+  );
+
+  it('keeps SDK tool-search ownership out of provider input and output conversion', () => {
+    const raw = {
+      type: 'tool_search_output' as const,
+      id: 'search-output',
+      execution: 'server' as const,
+      status: 'completed',
+      tools: [],
+    };
+    const owned = { ...raw, toolSearchAgentName: 'Owner' };
+    expect(getInputItems([owned])).toEqual(getInputItems([raw]));
+    expect(owned.toolSearchAgentName).toBe('Owner');
+    expect(
+      convertToOutputItem(getInputItems([owned]) as any)[0],
+    ).not.toHaveProperty('toolSearchAgentName');
+  });
+
+  it('replays caller linkage on MCP approval requests and responses', () => {
+    expect(
+      getInputItems([
+        {
+          type: 'hosted_tool_call',
+          id: 'mcpr_1',
+          name: 'mcp_approval_request',
+          caller: { type: 'program', callerId: 'call_prog_1' },
+          providerData: {
+            type: 'mcp_approval_request',
+            id: 'mcpr_1',
+            name: 'lookup',
+            arguments: '{}',
+            server_label: 'server',
+          },
+        },
+        {
+          type: 'hosted_tool_call',
+          name: 'mcp_approval_response',
+          caller: { type: 'program', callerId: 'call_prog_1' },
+          providerData: {
+            type: 'mcp_approval_response',
+            approve: true,
+            approval_request_id: 'mcpr_1',
+          },
+        },
+      ] as any),
+    ).toMatchObject([
+      {
+        type: 'mcp_approval_request',
+        id: 'mcpr_1',
+        caller: { type: 'program', caller_id: 'call_prog_1' },
+      },
+      {
+        type: 'mcp_approval_response',
+        approve: true,
+        approval_request_id: 'mcpr_1',
+        caller: { type: 'program', caller_id: 'call_prog_1' },
+      },
+    ]);
+  });
+
+  it('replays Programmatic Tool Calling items and caller linkage', () => {
+    expect(
+      getInputItems([
+        {
+          type: 'program',
+          id: 'prog_1',
+          callId: 'call_prog_1',
+          code: 'text("ok")',
+          fingerprint: 'fp_1',
+        },
+        {
+          type: 'function_call_result',
+          id: 'fc_out_1',
+          callId: 'call_1',
+          name: 'lookup',
+          status: 'completed',
+          output: 'ok',
+          caller: { type: 'program', callerId: 'call_prog_1' },
+        },
+        {
+          type: 'program_output',
+          id: 'prog_out_1',
+          callId: 'call_prog_1',
+          output: 'ok',
+          status: 'completed',
+          providerData: {
+            output: 'stale-output',
+            result: 'stale-result',
+            customField: 'kept',
+          },
+        },
+      ]),
+    ).toEqual([
+      {
+        type: 'program',
+        id: 'prog_1',
+        call_id: 'call_prog_1',
+        code: 'text("ok")',
+        fingerprint: 'fp_1',
+      },
+      {
+        type: 'function_call_output',
+        id: 'fc_out_1',
+        call_id: 'call_1',
+        output: 'ok',
+        status: 'completed',
+        caller: { type: 'program', caller_id: 'call_prog_1' },
+      },
+      {
+        type: 'program_output',
+        id: 'prog_out_1',
+        call_id: 'call_prog_1',
+        result: 'ok',
+        status: 'completed',
+        custom_field: 'kept',
+      },
+    ]);
+  });
+
   it('converts messages and tool calls/results', () => {
     const items = getInputItems([
       { role: 'user', content: 'hi', id: 'u1' },
@@ -441,6 +840,7 @@ describe('getInputItems', () => {
         type: 'shell_call_output',
         id: 'sh2',
         callId: 's1',
+        status: 'incomplete',
         output: [
           {
             stdout: 'hi',
@@ -492,6 +892,7 @@ describe('getInputItems', () => {
       type: 'shell_call_output',
       id: 'sh2',
       call_id: 's1',
+      status: 'incomplete',
       output: [
         {
           stdout: 'hi',
@@ -519,11 +920,458 @@ describe('getInputItems', () => {
     expect(items.some((entry) => entry.type === 'reasoning')).toBe(true);
   });
 
+  it('serializes apply_patch update move destinations for Responses input', () => {
+    const [item, inPlaceItem] = getInputItems([
+      {
+        type: 'apply_patch_call',
+        id: 'ap-move',
+        callId: 'p-move',
+        status: 'completed',
+        operation: {
+          type: 'update_file',
+          path: 'old.txt',
+          diff: '@@\n-old\n+new\n',
+          moveTo: 'renamed/new.txt',
+        },
+      },
+      {
+        type: 'apply_patch_call',
+        id: 'ap-in-place',
+        callId: 'p-in-place',
+        status: 'completed',
+        operation: {
+          type: 'update_file',
+          path: 'keep.txt',
+          diff: '@@\n-old\n+new\n',
+        },
+      },
+    ] as any);
+
+    expect(item).toMatchObject({
+      type: 'apply_patch_call',
+      call_id: 'p-move',
+      operation: {
+        type: 'update_file',
+        path: 'old.txt',
+        diff: '@@\n-old\n+new\n',
+        move_to: 'renamed/new.txt',
+      },
+    });
+    expect((item as any).operation).not.toHaveProperty('moveTo');
+    expect((inPlaceItem as any).operation).toEqual({
+      type: 'update_file',
+      path: 'keep.txt',
+      diff: '@@\n-old\n+new\n',
+    });
+  });
+
+  it('preserves replay-only Responses fields when rebuilding input items', () => {
+    const items = getInputItems([
+      {
+        type: 'message',
+        id: 'assistant-1',
+        role: 'assistant',
+        status: 'completed',
+        content: [
+          {
+            type: 'output_text',
+            text: 'done',
+            providerData: {
+              annotations: [
+                { type: 'url_citation', url: 'https://example.com' },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        type: 'reasoning',
+        id: 'reasoning-1',
+        content: [{ type: 'input_text', text: 'thinking' }],
+        providerData: {
+          encrypted_content: 'enc_reasoning',
+        },
+      },
+      {
+        type: 'computer_call',
+        id: 'computer-1',
+        callId: 'computer-call-1',
+        action: 'open',
+        status: 'in_progress',
+        providerData: {
+          pending_safety_checks: [{ id: 'check-1', code: 'confirm' }],
+        },
+      },
+      {
+        type: 'computer_call_result',
+        id: 'computer-result-1',
+        callId: 'computer-call-1',
+        output: { data: 'https://example.com/screenshot.png' },
+        providerData: {
+          acknowledged_safety_checks: [{ id: 'check-1', code: 'confirm' }],
+        },
+      },
+    ] as any);
+
+    expect(items[0]).toMatchObject({
+      type: 'message',
+      id: 'assistant-1',
+      role: 'assistant',
+      content: [
+        {
+          type: 'output_text',
+          text: 'done',
+          annotations: [{ type: 'url_citation', url: 'https://example.com' }],
+        },
+      ],
+    });
+    expect(items[1]).toMatchObject({
+      type: 'reasoning',
+      id: 'reasoning-1',
+      encrypted_content: 'enc_reasoning',
+    });
+    expect(items[2]).toMatchObject({
+      type: 'computer_call',
+      id: 'computer-1',
+      call_id: 'computer-call-1',
+      pending_safety_checks: [{ id: 'check-1', code: 'confirm' }],
+    });
+    expect(items[3]).toMatchObject({
+      type: 'computer_call_output',
+      id: 'computer-result-1',
+      call_id: 'computer-call-1',
+      acknowledged_safety_checks: [{ id: 'check-1', code: 'confirm' }],
+    });
+  });
+
+  it('omits empty computer safety checks when rebuilding input items', () => {
+    const items = getInputItems([
+      {
+        type: 'computer_call',
+        id: 'computer-empty-1',
+        callId: 'computer-empty-call-1',
+        action: { type: 'wait' },
+        status: 'completed',
+        providerData: {
+          pending_safety_checks: [],
+        },
+      },
+      {
+        type: 'computer_call_result',
+        id: 'computer-empty-result-1',
+        callId: 'computer-empty-call-1',
+        output: { data: 'https://example.com/screenshot.png' },
+        providerData: {
+          acknowledged_safety_checks: [],
+        },
+      },
+    ] as any);
+
+    expect(items[0]).toMatchObject({
+      type: 'computer_call',
+      id: 'computer-empty-1',
+      call_id: 'computer-empty-call-1',
+    });
+    expect(items[0]).not.toHaveProperty('pending_safety_checks');
+
+    expect(items[1]).toMatchObject({
+      type: 'computer_call_output',
+      id: 'computer-empty-result-1',
+      call_id: 'computer-empty-call-1',
+    });
+    expect(items[1]).not.toHaveProperty('acknowledged_safety_checks');
+  });
+
+  it('preserves batched computer actions when rebuilding input items', () => {
+    const items = getInputItems([
+      {
+        type: 'computer_call',
+        id: 'computer-2',
+        callId: 'computer-call-2',
+        status: 'completed',
+        actions: [
+          { type: 'move', x: 1, y: 2 },
+          { type: 'click', x: 1, y: 2, button: 'left' },
+        ],
+      },
+    ] as any);
+
+    expect(items[0]).toMatchObject({
+      type: 'computer_call',
+      id: 'computer-2',
+      call_id: 'computer-call-2',
+      action: { type: 'move', x: 1, y: 2 },
+      actions: [
+        { type: 'move', x: 1, y: 2 },
+        { type: 'click', x: 1, y: 2, button: 'left' },
+      ],
+    });
+  });
+
+  it('converts tool search items and namespaced function calls', () => {
+    const items = getInputItems([
+      {
+        type: 'tool_search_call',
+        id: 'ts_call',
+        status: 'completed',
+        arguments: {
+          namespaceHints: ['crm'],
+          terms: ['orders'],
+          maxResults: 3,
+        },
+      },
+      {
+        type: 'tool_search_output',
+        id: 'ts_output',
+        status: 'completed',
+        tools: [
+          {
+            type: 'tool_reference',
+            functionName: 'list_open_orders',
+            namespace: 'crm',
+          },
+        ],
+      },
+      {
+        type: 'function_call',
+        id: 'fc1',
+        callId: 'call_1',
+        name: 'list_open_orders',
+        namespace: 'crm',
+        arguments: '{"customer_id":"customer_42"}',
+        status: 'completed',
+      },
+    ] as any);
+
+    expect(items[0]).toEqual({
+      type: 'tool_search_call',
+      id: 'ts_call',
+      status: 'completed',
+      arguments: {
+        namespaceHints: ['crm'],
+        terms: ['orders'],
+        maxResults: 3,
+      },
+    });
+    expect(items[1]).toEqual({
+      type: 'tool_search_output',
+      id: 'ts_output',
+      status: 'completed',
+      tools: [
+        {
+          type: 'tool_reference',
+          function_name: 'list_open_orders',
+          namespace: 'crm',
+        },
+      ],
+    });
+    expect(items[2]).toMatchObject({
+      type: 'function_call',
+      id: 'fc1',
+      call_id: 'call_1',
+      name: 'list_open_orders',
+      namespace: 'crm',
+      arguments: '{"customer_id":"customer_42"}',
+      status: 'completed',
+    });
+  });
+
+  it('converts top-level tool search references without a namespace', () => {
+    const items = getInputItems([
+      {
+        type: 'tool_search_output',
+        id: 'ts_output',
+        status: 'completed',
+        tools: [
+          {
+            type: 'tool_reference',
+            functionName: 'get_shipping_eta',
+          },
+        ],
+      },
+    ] as any);
+
+    expect(items[0]).toEqual({
+      type: 'tool_search_output',
+      id: 'ts_output',
+      status: 'completed',
+      tools: [
+        {
+          type: 'tool_reference',
+          function_name: 'get_shipping_eta',
+        },
+      ],
+    });
+  });
+
+  it('preserves concrete tool payloads in tool search outputs', () => {
+    const items = getInputItems([
+      {
+        type: 'tool_search_output',
+        id: 'ts_output',
+        status: 'completed',
+        tools: [
+          {
+            type: 'namespace',
+            name: 'crm',
+            description: 'CRM tools.',
+            tools: [
+              {
+                type: 'function',
+                name: 'list_open_orders',
+                description: 'List open orders.',
+                deferLoading: true,
+                strict: true,
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    customerId: {
+                      type: 'string',
+                    },
+                  },
+                  required: ['customerId'],
+                  additionalProperties: false,
+                },
+              },
+            ],
+          },
+        ],
+      },
+    ] as any);
+
+    expect(items[0]).toEqual({
+      type: 'tool_search_output',
+      id: 'ts_output',
+      status: 'completed',
+      tools: [
+        {
+          type: 'namespace',
+          name: 'crm',
+          description: 'CRM tools.',
+          tools: [
+            {
+              type: 'function',
+              name: 'list_open_orders',
+              description: 'List open orders.',
+              defer_loading: true,
+              strict: true,
+              parameters: {
+                type: 'object',
+                properties: {
+                  customerId: {
+                    type: 'string',
+                  },
+                },
+                required: ['customerId'],
+                additionalProperties: false,
+              },
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  it('strips output-only created_by when replaying tool search outputs', () => {
+    const items = getInputItems([
+      {
+        type: 'tool_search_output',
+        id: 'ts_output',
+        status: 'completed',
+        tools: [],
+        providerData: {
+          call_id: 'call_ts_1',
+          execution: 'client',
+          created_by: 'assistant',
+        },
+      },
+    ] as any);
+
+    expect(items[0]).toEqual({
+      type: 'tool_search_output',
+      id: 'ts_output',
+      status: 'completed',
+      tools: [],
+      call_id: 'call_ts_1',
+      execution: 'client',
+    });
+  });
+
+  it('strips output-only created_by after expanding provider data', () => {
+    const items = getInputItems([
+      {
+        type: 'function_call',
+        id: 'fc_created_by',
+        callId: 'call_created_by',
+        name: 'lookup',
+        arguments: '{}',
+        status: 'completed',
+        providerData: {
+          created_by: 'assistant',
+          retained: 'provider metadata',
+        },
+      },
+    ] as any);
+
+    expect(items[0]).toEqual({
+      type: 'function_call',
+      id: 'fc_created_by',
+      call_id: 'call_created_by',
+      name: 'lookup',
+      arguments: '{}',
+      status: 'completed',
+      retained: 'provider metadata',
+    });
+  });
+
+  it('preserves raw tool search call_id and execution fields when replaying raw Responses items', () => {
+    const items = getInputItems([
+      {
+        type: 'tool_search_call',
+        id: 'ts_call',
+        call_id: 'call_ts_1',
+        execution: 'client',
+        status: 'completed',
+        arguments: {
+          paths: ['crm.lookup_account'],
+        },
+      },
+      {
+        type: 'tool_search_output',
+        id: 'ts_output',
+        call_id: 'call_ts_1',
+        execution: 'client',
+        status: 'completed',
+        tools: [],
+      },
+    ] as any);
+
+    expect(items[0]).toEqual({
+      type: 'tool_search_call',
+      id: 'ts_call',
+      call_id: 'call_ts_1',
+      execution: 'client',
+      status: 'completed',
+      arguments: {
+        paths: ['crm.lookup_account'],
+      },
+    });
+    expect(items[1]).toEqual({
+      type: 'tool_search_output',
+      id: 'ts_output',
+      call_id: 'call_ts_1',
+      execution: 'client',
+      status: 'completed',
+      tools: [],
+    });
+  });
+
   it('converts structured tool outputs into input items', () => {
     const items = getInputItems([
       {
         type: 'function_call_result',
         callId: 'c2',
+        namespace: 'crm',
         output: [
           { type: 'input_text', text: 'hello' },
           {
@@ -590,9 +1438,15 @@ describe('getInputItems', () => {
   });
 
   it('handles string and fallback outputs for function_call_result', () => {
+    const schemaJson = JSON.stringify({ type: 'text', text: 'ok' });
     const items = getInputItems([
       { type: 'function_call_result', callId: 'str', output: 'ok' },
       { type: 'function_call_result', callId: 'num', output: 42 },
+      {
+        type: 'function_call_result',
+        callId: 'schema',
+        output: { type: 'text', text: schemaJson },
+      },
     ] as any);
 
     expect(items[0]).toMatchObject({
@@ -604,6 +1458,11 @@ describe('getInputItems', () => {
       type: 'function_call_output',
       call_id: 'num',
       output: '42',
+    });
+    expect(items[2]).toMatchObject({
+      type: 'function_call_output',
+      call_id: 'schema',
+      output: schemaJson,
     });
   });
 
@@ -701,6 +1560,31 @@ describe('getInputItems', () => {
         },
       ] as any),
     ).toThrow(UserError);
+  });
+
+  it('treats raw base64 input_file strings in messages as inline data', () => {
+    const base64 = Buffer.from('message-inline').toString('base64');
+    const items = getInputItems([
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'input_file',
+            file: base64,
+            filename: 'inline.txt',
+          },
+        ],
+      },
+    ] as any);
+
+    const user = items.find((entry) => (entry as any).role === 'user') as any;
+    expect(user.content).toEqual([
+      {
+        type: 'input_file',
+        file_data: base64,
+        filename: 'inline.txt',
+      },
+    ]);
   });
 
   it('converts legacy input_image fields in structured outputs', () => {
@@ -802,6 +1686,129 @@ describe('getInputItems', () => {
         {
           type: 'input_image',
           image_url: `data:image/png;base64,${bytes.toString('base64')}`,
+        },
+      ],
+    });
+  });
+
+  it('converts ToolOutputImage mimeType aliases into data URLs', () => {
+    const base64 = Buffer.from('ai-image').toString('base64');
+    const items = getInputItems([
+      {
+        type: 'function_call_result',
+        callId: 'c6',
+        output: {
+          type: 'image',
+          image: {
+            data: base64,
+            mimeType: 'image/jpeg',
+          },
+        },
+      },
+      {
+        type: 'function_call_result',
+        callId: 'c7',
+        output: {
+          type: 'image',
+          data: base64,
+          mimeType: 'image/jpeg',
+        },
+      },
+    ] as any);
+
+    expect(items[0]).toMatchObject({
+      type: 'function_call_output',
+      call_id: 'c6',
+      output: [
+        {
+          type: 'input_image',
+          image_url: `data:image/jpeg;base64,${base64}`,
+        },
+      ],
+    });
+    expect(items[1]).toMatchObject({
+      type: 'function_call_output',
+      call_id: 'c7',
+      output: [
+        {
+          type: 'input_image',
+          image_url: `data:image/jpeg;base64,${base64}`,
+        },
+      ],
+    });
+  });
+
+  it('preserves existing data URLs when ToolOutputImage mimeType aliases are present', () => {
+    const base64 = Buffer.from('existing-data-url').toString('base64');
+    const dataUrl = `data:image/jpeg;base64,${base64}`;
+    const items = getInputItems([
+      {
+        type: 'function_call_result',
+        callId: 'c8',
+        output: {
+          type: 'image',
+          image: {
+            data: dataUrl,
+            mimeType: 'image/jpeg',
+          },
+        },
+      },
+      {
+        type: 'function_call_result',
+        callId: 'c9',
+        output: {
+          type: 'image',
+          data: dataUrl,
+          mimeType: 'image/jpeg',
+        },
+      },
+    ] as any);
+
+    expect(items[0]).toMatchObject({
+      type: 'function_call_output',
+      call_id: 'c8',
+      output: [
+        {
+          type: 'input_image',
+          image_url: dataUrl,
+        },
+      ],
+    });
+    expect(items[1]).toMatchObject({
+      type: 'function_call_output',
+      call_id: 'c9',
+      output: [
+        {
+          type: 'input_image',
+          image_url: dataUrl,
+        },
+      ],
+    });
+  });
+
+  it('falls back to top-level mimeType for nested image data', () => {
+    const base64 = Buffer.from('top-level-mimetype').toString('base64');
+    const items = getInputItems([
+      {
+        type: 'function_call_result',
+        callId: 'c10',
+        output: {
+          type: 'image',
+          image: {
+            data: base64,
+          },
+          mimeType: 'image/jpeg',
+        },
+      },
+    ] as any);
+
+    expect(items[0]).toMatchObject({
+      type: 'function_call_output',
+      call_id: 'c10',
+      output: [
+        {
+          type: 'input_image',
+          image_url: `data:image/jpeg;base64,${base64}`,
         },
       ],
     });
@@ -973,12 +1980,35 @@ describe('getInputItems', () => {
         type: 'hosted_tool_call',
         id: 'c',
         status: 'completed',
+        caller: { type: 'program', callerId: 'call_prog_1' },
         providerData: { type: 'code_interpreter', code: 'print()' },
       },
     ] as any);
     expect(ci[0]).toMatchObject({
       type: 'code_interpreter_call',
       code: 'print()',
+      caller: { type: 'program', caller_id: 'call_prog_1' },
+    });
+
+    const mcp = getInputItems([
+      {
+        type: 'hosted_tool_call',
+        id: 'mcp_1',
+        name: 'mcp_call',
+        status: 'completed',
+        caller: { type: 'program', callerId: 'call_prog_1' },
+        providerData: {
+          type: 'mcp_call',
+          id: 'mcp_1',
+          name: 'lookup',
+          arguments: '{}',
+          server_label: 'server',
+        },
+      },
+    ] as any);
+    expect(mcp[0]).toMatchObject({
+      type: 'mcp_call',
+      caller: { type: 'program', caller_id: 'call_prog_1' },
     });
 
     const img = getInputItems([
@@ -1424,6 +2454,208 @@ describe('getInputItems', () => {
 });
 
 describe('convertToOutputItem', () => {
+  it('lifts hosted Programmatic Tool Calling caller linkage', () => {
+    expect(
+      convertToOutputItem([
+        {
+          type: 'code_interpreter_call',
+          id: 'ci_1',
+          code: 'print("ok")',
+          container_id: 'container_1',
+          outputs: [{ type: 'logs', logs: 'ok' }],
+          status: 'completed',
+          caller: { type: 'program', caller_id: 'call_prog_1' },
+        },
+      ] as any),
+    ).toEqual([
+      {
+        type: 'hosted_tool_call',
+        id: 'ci_1',
+        name: 'code_interpreter_call',
+        status: 'completed',
+        output: undefined,
+        caller: { type: 'program', callerId: 'call_prog_1' },
+        providerData: {
+          type: 'code_interpreter_call',
+          id: 'ci_1',
+          code: 'print("ok")',
+          container_id: 'container_1',
+          outputs: [{ type: 'logs', logs: 'ok' }],
+        },
+      },
+    ]);
+  });
+
+  it('lifts hosted MCP caller linkage', () => {
+    const [output] = convertToOutputItem([
+      {
+        type: 'mcp_call',
+        id: 'mcp_1',
+        name: 'lookup',
+        arguments: '{}',
+        server_label: 'server',
+        status: 'completed',
+        output: 'ok',
+        caller: { type: 'program', caller_id: 'call_prog_1' },
+      },
+    ] as any);
+
+    expect(output).toMatchObject({
+      type: 'hosted_tool_call',
+      id: 'mcp_1',
+      name: 'mcp_call',
+      caller: { type: 'program', callerId: 'call_prog_1' },
+    });
+    expect(output.providerData).not.toHaveProperty('caller');
+  });
+
+  it.each([
+    'legacy error',
+    { type: 'http_error', code: 502, message: 'upstream unavailable' },
+    { type: 'mcp_protocol_error', code: -32603, message: 'internal error' },
+    {
+      type: 'mcp_tool_execution_error',
+      content: [{ type: 'text', text: 'failed' }],
+    },
+  ])('preserves hosted MCP error payloads through replay: %j', (error) => {
+    const [output] = convertToOutputItem([
+      {
+        type: 'mcp_call',
+        id: 'mcp_error',
+        name: 'lookup',
+        arguments: '{}',
+        server_label: 'server',
+        status: 'failed',
+        error,
+      },
+    ] as any);
+
+    expect(output.providerData?.error).toEqual(error);
+    const [replayed] = getInputItems([output]);
+    expect(replayed).toMatchObject({
+      type: 'mcp_call',
+      id: 'mcp_error',
+      name: 'lookup',
+      arguments: '{}',
+      server_label: 'server',
+      error,
+    });
+  });
+
+  it.each(['lookup result', ''])('replays hosted MCP output %j', (result) => {
+    const [output] = convertToOutputItem([
+      {
+        type: 'mcp_call',
+        id: 'mcp_1',
+        name: 'lookup',
+        arguments: '{}',
+        server_label: 'server',
+        status: 'completed',
+        output: result,
+      },
+    ] as any);
+
+    expect(output).toMatchObject({
+      type: 'hosted_tool_call',
+      id: 'mcp_1',
+      name: 'mcp_call',
+      output: result,
+    });
+    expect(output.providerData).not.toHaveProperty('output');
+    expect(getInputItems([output])[0]).toMatchObject({
+      type: 'mcp_call',
+      output: result,
+    });
+  });
+
+  it.each([undefined, '', '[redacted]'])(
+    'replays the current hosted MCP output %j instead of stale provider data',
+    (result) => {
+      const [output] = convertToOutputItem([
+        {
+          type: 'mcp_call',
+          id: 'mcp_1',
+          name: 'lookup',
+          arguments: '{}',
+          server_label: 'server',
+          status: 'completed',
+          output: 'original result',
+        },
+      ]);
+      if (output.type !== 'hosted_tool_call') {
+        throw new Error('Expected a hosted tool call.');
+      }
+      output.providerData = { ...output.providerData, output: 'stale result' };
+      output.output = result;
+
+      const [replayed] = getInputItems([output]);
+      expect(replayed).toHaveProperty('output', result);
+      const serialized = JSON.parse(JSON.stringify(replayed));
+      if (result === undefined) {
+        expect(serialized).not.toHaveProperty('output');
+      } else {
+        expect(serialized.output).toBe(result);
+      }
+    },
+  );
+
+  it('converts Programmatic Tool Calling items and caller linkage', () => {
+    const out = convertToOutputItem([
+      {
+        type: 'program',
+        id: 'prog_1',
+        call_id: 'call_prog_1',
+        code: 'text("ok")',
+        fingerprint: 'fp_1',
+      },
+      {
+        type: 'function_call',
+        id: 'fc_1',
+        call_id: 'call_1',
+        name: 'lookup',
+        arguments: '{}',
+        status: 'completed',
+        caller: { type: 'program', caller_id: 'call_prog_1' },
+      },
+      {
+        type: 'program_output',
+        id: 'prog_out_1',
+        call_id: 'call_prog_1',
+        result: 'ok',
+        status: 'completed',
+      },
+    ] as any);
+
+    expect(out).toEqual([
+      {
+        type: 'program',
+        id: 'prog_1',
+        callId: 'call_prog_1',
+        code: 'text("ok")',
+        fingerprint: 'fp_1',
+        providerData: {},
+      },
+      {
+        type: 'function_call',
+        id: 'fc_1',
+        callId: 'call_1',
+        name: 'lookup',
+        status: 'completed',
+        arguments: '{}',
+        caller: { type: 'program', callerId: 'call_prog_1' },
+        providerData: { id: 'fc_1', type: 'function_call' },
+      },
+      {
+        type: 'program_output',
+        id: 'prog_out_1',
+        callId: 'call_prog_1',
+        output: 'ok',
+        status: 'completed',
+        providerData: {},
+      },
+    ]);
+  });
+
   it('converts output items', () => {
     const out = convertToOutputItem([
       {
@@ -1452,7 +2684,7 @@ describe('convertToOutputItem', () => {
         type: 'computer_call',
         id: 'cc',
         call_id: 'x',
-        action: 'open',
+        action: { type: 'wait' },
         status: 'completed',
         pending_safety_checks: [],
       },
@@ -1469,6 +2701,260 @@ describe('convertToOutputItem', () => {
       text: 'hi',
       providerData: {
         annotations: [{ type: 'url_citation', url: 'https://example.com' }],
+      },
+    });
+  });
+
+  it('preserves batched computer actions in output items', () => {
+    const out = convertToOutputItem([
+      {
+        type: 'computer_call',
+        id: 'cc-actions',
+        call_id: 'x-actions',
+        actions: [
+          { type: 'move', x: 10, y: 20 },
+          { type: 'click', x: 10, y: 20, button: 'left' },
+        ],
+        status: 'completed',
+        pending_safety_checks: [],
+      },
+    ] as any);
+
+    expect(out[0]).toMatchObject({
+      type: 'computer_call',
+      callId: 'x-actions',
+      action: { type: 'move', x: 10, y: 20 },
+      actions: [
+        { type: 'move', x: 10, y: 20 },
+        { type: 'click', x: 10, y: 20, button: 'left' },
+      ],
+    });
+  });
+
+  it('converts tool search outputs and preserves function namespaces', () => {
+    const out = convertToOutputItem([
+      {
+        type: 'tool_search_call',
+        id: 'ts_call',
+        status: 'completed',
+        arguments: {
+          namespaceHints: ['crm'],
+          terms: ['orders'],
+          maxResults: 3,
+        },
+      },
+      {
+        type: 'tool_search_output',
+        id: 'ts_output',
+        status: 'completed',
+        tools: [
+          {
+            type: 'tool_reference',
+            function_name: 'list_open_orders',
+            namespace: 'crm',
+          },
+        ],
+      },
+      {
+        type: 'function_call',
+        id: 'fc1',
+        call_id: 'call_1',
+        name: 'list_open_orders',
+        namespace: 'crm',
+        arguments: '{"customer_id":"customer_42"}',
+        status: 'completed',
+      },
+    ] as any);
+
+    expect(out[0]).toEqual({
+      type: 'tool_search_call',
+      id: 'ts_call',
+      status: 'completed',
+      arguments: {
+        namespaceHints: ['crm'],
+        terms: ['orders'],
+        maxResults: 3,
+      },
+      providerData: {},
+    });
+    expect(out[1]).toEqual({
+      type: 'tool_search_output',
+      id: 'ts_output',
+      status: 'completed',
+      tools: [
+        {
+          type: 'tool_reference',
+          functionName: 'list_open_orders',
+          namespace: 'crm',
+        },
+      ],
+      providerData: {},
+    });
+    expect(out[2]).toMatchObject({
+      type: 'function_call',
+      id: 'fc1',
+      callId: 'call_1',
+      name: 'list_open_orders',
+      namespace: 'crm',
+      arguments: '{"customer_id":"customer_42"}',
+      status: 'completed',
+    });
+  });
+
+  it('converts top-level tool search outputs without a namespace', () => {
+    const out = convertToOutputItem([
+      {
+        type: 'tool_search_output',
+        id: 'ts_output',
+        status: 'completed',
+        tools: [
+          {
+            type: 'tool_reference',
+            function_name: 'get_shipping_eta',
+          },
+        ],
+      },
+    ] as any);
+
+    expect(out[0]).toEqual({
+      type: 'tool_search_output',
+      id: 'ts_output',
+      status: 'completed',
+      tools: [
+        {
+          type: 'tool_reference',
+          functionName: 'get_shipping_eta',
+        },
+      ],
+      providerData: {},
+    });
+  });
+
+  it('preserves concrete tool payloads from tool search outputs', () => {
+    const out = convertToOutputItem([
+      {
+        type: 'tool_search_output',
+        id: 'ts_output',
+        status: 'completed',
+        tools: [
+          {
+            type: 'namespace',
+            name: 'crm',
+            description: 'CRM tools.',
+            tools: [
+              {
+                type: 'function',
+                name: 'list_open_orders',
+                description: 'List open orders.',
+                defer_loading: true,
+                strict: true,
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    customerId: {
+                      type: 'string',
+                    },
+                  },
+                  required: ['customerId'],
+                  additionalProperties: false,
+                },
+              },
+            ],
+          },
+          {
+            type: 'function',
+            name: 'get_shipping_eta',
+            description: 'Look up a shipment ETA.',
+            defer_loading: true,
+            strict: true,
+            parameters: {
+              type: 'object',
+              properties: {
+                trackingNumber: {
+                  type: 'string',
+                },
+              },
+              required: ['trackingNumber'],
+              additionalProperties: false,
+            },
+          },
+        ],
+      },
+    ] as any);
+
+    expect(out[0]).toEqual({
+      type: 'tool_search_output',
+      id: 'ts_output',
+      status: 'completed',
+      tools: [
+        {
+          type: 'namespace',
+          name: 'crm',
+          description: 'CRM tools.',
+          tools: [
+            {
+              type: 'function',
+              name: 'list_open_orders',
+              description: 'List open orders.',
+              deferLoading: true,
+              strict: true,
+              parameters: {
+                type: 'object',
+                properties: {
+                  customerId: {
+                    type: 'string',
+                  },
+                },
+                required: ['customerId'],
+                additionalProperties: false,
+              },
+            },
+          ],
+        },
+        {
+          type: 'function',
+          name: 'get_shipping_eta',
+          description: 'Look up a shipment ETA.',
+          deferLoading: true,
+          strict: true,
+          parameters: {
+            type: 'object',
+            properties: {
+              trackingNumber: {
+                type: 'string',
+              },
+            },
+            required: ['trackingNumber'],
+            additionalProperties: false,
+          },
+        },
+      ],
+      providerData: {},
+    });
+  });
+
+  it('preserves official tool search metadata when converting outputs', () => {
+    const out = convertToOutputItem([
+      {
+        type: 'tool_search_output',
+        id: 'ts_output',
+        status: 'completed',
+        call_id: 'call_ts_1',
+        execution: 'client',
+        created_by: 'assistant',
+        tools: [],
+      },
+    ] as any);
+
+    expect(out[0]).toEqual({
+      type: 'tool_search_output',
+      id: 'ts_output',
+      status: 'completed',
+      tools: [],
+      providerData: {
+        call_id: 'call_ts_1',
+        execution: 'client',
+        created_by: 'assistant',
       },
     });
   });
@@ -1494,6 +2980,7 @@ describe('convertToOutputItem', () => {
         id: 'out-1',
         call_id: 'call-1',
         name: 'lookup',
+        namespace: 'crm',
         output: 'done',
       } as any,
     ]);
@@ -1503,9 +2990,28 @@ describe('convertToOutputItem', () => {
       id: 'out-1',
       callId: 'call-1',
       name: 'lookup',
+      namespace: 'crm',
       output: 'done',
       status: 'completed',
     });
+  });
+
+  it('rejects function call outputs without the linkage required by the protocol', () => {
+    expect(() =>
+      convertToOutputItem([
+        {
+          type: 'function_call_output',
+          id: 'out-unpaired',
+          name: 'lookup',
+          output: 'private result',
+          status: 'completed',
+        },
+      ]),
+    ).toThrow(
+      new UserError(
+        'Cannot convert a function call output without a call_id into a paired tool result.',
+      ),
+    );
   });
 
   it('converts structured function_call_output payloads into structured outputs', () => {
@@ -1652,6 +3158,7 @@ describe('convertToOutputItem', () => {
         type: 'shell_call_output',
         id: 'sh2',
         call_id: 's1',
+        status: 'incomplete',
         output: [
           {
             stdout: 'hi',
@@ -1684,6 +3191,7 @@ describe('convertToOutputItem', () => {
     expect(out[1]).toMatchObject({
       type: 'shell_call_output',
       callId: 's1',
+      status: 'incomplete',
       output: [
         {
           stdout: 'hi',
@@ -1704,4 +3212,141 @@ describe('convertToOutputItem', () => {
       output: 'conflict',
     });
   });
+
+  it('preserves apply_patch update move destinations from Responses output', () => {
+    const [output] = convertToOutputItem([
+      {
+        type: 'apply_patch_call',
+        id: 'ap-move',
+        call_id: 'p-move',
+        status: 'in_progress',
+        operation: {
+          type: 'update_file',
+          path: 'old.txt',
+          diff: '@@\n-old\n+new\n',
+          move_to: 'renamed/new.txt',
+        },
+      } as any,
+    ]);
+
+    expect(output).toMatchObject({
+      type: 'apply_patch_call',
+      callId: 'p-move',
+      operation: {
+        type: 'update_file',
+        path: 'old.txt',
+        diff: '@@\n-old\n+new\n',
+        moveTo: 'renamed/new.txt',
+      },
+    });
+  });
+
+  it.each([undefined, null])(
+    'keeps apply_patch updates in place when move_to is %s',
+    (moveTo) => {
+      const operation = {
+        type: 'update_file',
+        path: 'keep.txt',
+        diff: '@@\n-old\n+new\n',
+        ...(moveTo !== undefined ? { move_to: moveTo } : {}),
+      };
+      const [output] = convertToOutputItem([
+        {
+          type: 'apply_patch_call',
+          id: 'ap-in-place',
+          call_id: 'p-in-place',
+          status: 'in_progress',
+          operation,
+        } as any,
+      ]);
+
+      expect((output as any).operation).toEqual({
+        type: 'update_file',
+        path: 'keep.txt',
+        diff: '@@\n-old\n+new\n',
+      });
+    },
+  );
+
+  it.each([5, ''])(
+    'rejects malformed apply_patch move destinations: %j',
+    (moveTo) => {
+      expect(() =>
+        convertToOutputItem([
+          {
+            type: 'apply_patch_call',
+            id: 'ap-invalid-move',
+            call_id: 'p-invalid-move',
+            status: 'in_progress',
+            operation: {
+              type: 'update_file',
+              path: 'old.txt',
+              diff: '@@\n-old\n+new\n',
+              move_to: moveTo,
+            },
+          } as any,
+        ]),
+      ).toThrowError(
+        'apply_patch_call update_file move_to must be a non-empty string',
+      );
+    },
+  );
+
+  it.each([
+    [
+      'camelCase moveTo on update_file',
+      {
+        type: 'update_file',
+        path: 'old.txt',
+        diff: '@@\n-old\n+new\n',
+        moveTo: 'unsupported.txt',
+      },
+      {
+        type: 'update_file',
+        path: 'old.txt',
+        diff: '@@\n-old\n+new\n',
+      },
+    ],
+    [
+      'move_to on create_file',
+      {
+        type: 'create_file',
+        path: 'created.txt',
+        diff: '+created\n',
+        move_to: 'unsupported.txt',
+      },
+      {
+        type: 'create_file',
+        path: 'created.txt',
+        diff: '+created\n',
+      },
+    ],
+    [
+      'move_to on delete_file',
+      {
+        type: 'delete_file',
+        path: 'deleted.txt',
+        move_to: 'unsupported.txt',
+      },
+      {
+        type: 'delete_file',
+        path: 'deleted.txt',
+      },
+    ],
+  ])(
+    'ignores unsupported apply_patch destinations: %s',
+    (_, operation, expected) => {
+      const [output] = convertToOutputItem([
+        {
+          type: 'apply_patch_call',
+          id: 'ap-unsupported-move',
+          call_id: 'p-unsupported-move',
+          status: 'in_progress',
+          operation,
+        } as any,
+      ]);
+
+      expect((output as any).operation).toEqual(expected);
+    },
+  );
 });

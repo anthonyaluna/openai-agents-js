@@ -1,20 +1,16 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { once } from 'node:events';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { RealtimeSession } from '../src/realtimeSession';
 import { RealtimeAgent } from '../src/realtimeAgent';
 import type { RealtimeItem } from '../src/items';
-import { FakeTransport, TEST_TOOL, fakeModelMessage } from './stubs';
+import { FakeTransport, fakeModelMessage } from './stubs';
 import * as guardrailModule from '../src/guardrail';
 import {
   Usage,
   ModelBehaviorError,
-  RunToolApprovalItem,
-  ToolTimeoutError,
-  defineToolInputGuardrail,
-  defineToolOutputGuardrail,
-  ToolGuardrailFunctionOutputFactory,
-  ToolInputGuardrailTripwireTriggered,
-  ToolOutputGuardrailTripwireTriggered,
+  UserError,
+  handoff,
+  tool,
+  type MCPServer,
 } from '@openai/agents-core';
 import * as utils from '../src/utils';
 import type { TransportToolCallEvent } from '../src/transportLayerEvents';
@@ -25,10 +21,9 @@ import {
 import { OpenAIRealtimeWebRTC } from '../src/openaiRealtimeWebRtc';
 import { OpenAIRealtimeWebSocket } from '../src/openaiRealtimeWebsocket';
 import { toNewSessionConfig } from '../src/clientMessages';
-import { tool } from '@openai/agents-core';
-import { backgroundResult } from '../src/tool';
 import { z } from 'zod';
 import logger from '../src/logger';
+import { waitForEvent } from './realtimeSessionTestUtils';
 
 function createMessage(id: string, text: string): RealtimeItem {
   return {
@@ -40,11 +35,26 @@ function createMessage(id: string, text: string): RealtimeItem {
   } as RealtimeItem;
 }
 
-async function waitForEvent<T extends unknown[]>(
-  emitter: object,
-  eventName: string,
-): Promise<T> {
-  return (await once(emitter as any, eventName)) as T;
+class FakeMCPServer implements MCPServer {
+  cacheToolsList = false;
+  name = 'test-mcp-server';
+
+  connect = vi.fn(async () => {});
+  close = vi.fn(async () => {});
+  invalidateToolsCache = vi.fn(async () => {});
+  callTool = vi.fn(async () => [{ type: 'text', text: 'ok' }] as any);
+  listTools: MCPServer['listTools'] = vi.fn(async () => [
+    {
+      name: 'lookup_account',
+      description: 'Look up an account',
+      inputSchema: {
+        type: 'object' as const,
+        properties: {},
+        required: [] as string[],
+        additionalProperties: false,
+      },
+    },
+  ]);
 }
 
 describe('RealtimeSession', () => {
@@ -52,10 +62,318 @@ describe('RealtimeSession', () => {
   let session: RealtimeSession;
 
   beforeEach(async () => {
+    vi.stubEnv('OPENAI_AGENTS_DISABLE_TRACING', undefined);
     transport = new FakeTransport();
     const agent = new RealtimeAgent({ name: 'A', handoffs: [] });
     session = new RealtimeSession(agent, { transport });
     await session.connect({ apiKey: 'test' });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('rejects programmatic function tools before connecting', async () => {
+    const execute = vi.fn(async () => 'should not run');
+    const programmaticTool = tool({
+      name: 'program_only',
+      description: 'Only callable from a program.',
+      parameters: z.object({}),
+      allowedCallers: ['programmatic'],
+      execute,
+    });
+    const agent = new RealtimeAgent({
+      name: 'Programmatic tool agent',
+      tools: [programmaticTool],
+    });
+    const localTransport = new FakeTransport();
+    const localSession = new RealtimeSession(agent, {
+      transport: localTransport,
+    });
+
+    await expect(localSession.connect({ apiKey: 'test' })).rejects.toThrow(
+      "Realtime does not support function tool 'program_only' with allowedCallers including 'programmatic'. Programmatic Tool Calling is only supported with the Responses API.",
+    );
+    expect(localTransport.connectCalls).toHaveLength(0);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('rejects duplicate function tool and handoff names before connecting', async () => {
+    const targetAgent = new RealtimeAgent({ name: 'Billing' });
+    const duplicateTool = tool({
+      name: 'transfer_to_Billing',
+      description: 'Conflicts with the billing handoff.',
+      parameters: z.object({}),
+      execute: async () => 'function tool',
+    });
+    const sourceAgent = new RealtimeAgent({
+      name: 'Triage',
+      tools: [duplicateTool],
+      handoffs: [targetAgent],
+    });
+    const localTransport = new FakeTransport();
+    const localSession = new RealtimeSession(sourceAgent, {
+      transport: localTransport,
+    });
+
+    await expect(localSession.connect({ apiKey: 'test' })).rejects.toThrow(
+      new UserError(
+        "Duplicate Realtime tool name found: 'transfer_to_Billing' (function tool and handoff). Realtime function tool and handoff names must be unique. Rename one of them before starting the session.",
+      ),
+    );
+    expect(localTransport.connectCalls).toHaveLength(0);
+  });
+
+  it('reports duplicate same-kind Realtime tool names deterministically', async () => {
+    const duplicateOne = tool({
+      name: 'lookup',
+      description: 'First lookup tool.',
+      parameters: z.object({}),
+      execute: async () => 'first',
+    });
+    const duplicateTwo = tool({
+      name: 'lookup',
+      description: 'Second lookup tool.',
+      parameters: z.object({}),
+      execute: async () => 'second',
+    });
+    const firstTarget = new RealtimeAgent({ name: 'First' });
+    const secondTarget = new RealtimeAgent({ name: 'Second' });
+    const sourceAgent = new RealtimeAgent({
+      name: 'Triage',
+      tools: [duplicateOne, duplicateTwo],
+      handoffs: [
+        handoff(firstTarget, { toolNameOverride: 'delegate' }),
+        handoff(secondTarget, { toolNameOverride: 'delegate' }),
+      ],
+    });
+    const localSession = new RealtimeSession(sourceAgent, {
+      transport: new FakeTransport(),
+    });
+
+    await expect(localSession.connect({ apiKey: 'test' })).rejects.toThrow(
+      "Duplicate Realtime tool names found: 'delegate' (2 handoffs), 'lookup' (2 function tools)",
+    );
+  });
+
+  it('ignores disabled tools when validating Realtime tool names', async () => {
+    const targetAgent = new RealtimeAgent({ name: 'Billing' });
+    const disabledTool = tool({
+      name: 'transfer_to_Billing',
+      description: 'Disabled conflicting tool.',
+      parameters: z.object({}),
+      isEnabled: false,
+      execute: async () => 'disabled',
+    });
+    const sourceAgent = new RealtimeAgent({
+      name: 'Triage',
+      tools: [disabledTool],
+      handoffs: [targetAgent],
+    });
+    const localTransport = new FakeTransport();
+    const localSession = new RealtimeSession(sourceAgent, {
+      transport: localTransport,
+    });
+
+    await localSession.connect({ apiKey: 'test' });
+
+    expect(localTransport.connectCalls).toHaveLength(1);
+    expect(
+      localTransport.connectCalls[0]?.initialSessionConfig?.tools,
+    ).toHaveLength(1);
+  });
+
+  it('dispatches delayed sibling calls against the source response snapshot', async () => {
+    const sourceExecute = vi.fn(async () => 'source tool output');
+    const targetExecute = vi.fn(async () => 'target tool output');
+    const originalTool = tool({
+      name: 'finish_original_work',
+      description: 'Finish work owned by the original agent.',
+      parameters: z.object({}),
+      execute: sourceExecute,
+    });
+    const targetTool = tool({
+      name: 'finish_original_work',
+      description: 'A same-named tool owned by the target agent.',
+      parameters: z.object({}),
+      execute: targetExecute,
+    });
+    const targetAgent = new RealtimeAgent({
+      name: 'Billing',
+      tools: [targetTool],
+    });
+    const sourceAgent = new RealtimeAgent({
+      name: 'Triage',
+      tools: [originalTool],
+      handoffs: [targetAgent],
+    });
+    const sourceToolStart = vi.fn();
+    const targetToolStart = vi.fn();
+    sourceAgent.on('agent_tool_start', sourceToolStart);
+    targetAgent.on('agent_tool_start', targetToolStart);
+    const localTransport = new FakeTransport();
+    const localSession = new RealtimeSession(sourceAgent, {
+      transport: localTransport,
+    });
+    await localSession.connect({ apiKey: 'test' });
+
+    localTransport.emit('turn_started', {
+      type: 'response_started',
+      providerData: { response: { id: 'source-response' } },
+    });
+    localTransport.emit('function_call', {
+      type: 'function_call',
+      name: 'transfer_to_Billing',
+      callId: 'handoff-call',
+      arguments: '{}',
+      responseId: 'source-response',
+    } as any);
+
+    await vi.waitFor(() => {
+      expect(localSession.currentAgent).toBe(targetAgent);
+    });
+
+    localTransport.emit('turn_started', {
+      type: 'response_started',
+      providerData: { response: { id: 'target-response' } },
+    });
+    localTransport.emit('function_call', {
+      type: 'function_call',
+      name: 'finish_original_work',
+      callId: 'tool-call',
+      arguments: '{}',
+      responseId: 'source-response',
+    } as any);
+
+    await vi.waitFor(() => {
+      expect(localTransport.sendFunctionCallOutputCalls).toHaveLength(2);
+    });
+
+    expect(localSession.currentAgent).toBe(targetAgent);
+    expect(sourceExecute).toHaveBeenCalledTimes(1);
+    expect(targetExecute).not.toHaveBeenCalled();
+    expect(sourceToolStart).toHaveBeenCalledTimes(1);
+    expect(targetToolStart).not.toHaveBeenCalled();
+    expect(
+      localTransport.sendFunctionCallOutputCalls.map(
+        ([toolCall]) => toolCall.callId,
+      ),
+    ).toEqual(expect.arrayContaining(['handoff-call', 'tool-call']));
+
+    const errors: unknown[] = [];
+    localSession.on('error', (event) => errors.push(event.error));
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    localTransport.emit('function_call', {
+      type: 'function_call',
+      name: 'finish_original_work',
+      callId: 'missing-response-id-call',
+      arguments: '{}',
+    } as any);
+
+    await vi.waitFor(() => {
+      expect(errors).toHaveLength(1);
+    });
+    expect(errors[0]).toEqual(
+      new ModelBehaviorError(
+        'Realtime function call is missing a responseId and cannot be dispatched safely.',
+      ),
+    );
+    expect(sourceExecute).toHaveBeenCalledTimes(1);
+    expect(targetExecute).not.toHaveBeenCalled();
+    expect(localTransport.sendFunctionCallOutputCalls).toHaveLength(2);
+    errorSpy.mockRestore();
+  });
+
+  it('resumes an approved tool call with its original agent snapshot', async () => {
+    const execute = vi.fn(async () => 'approved original output');
+    const approvalTool = tool({
+      name: 'approve_original_work',
+      description: 'Run work after approval.',
+      parameters: z.object({}),
+      needsApproval: true,
+      execute,
+    });
+    const targetAgent = new RealtimeAgent({ name: 'Billing' });
+    const sourceAgent = new RealtimeAgent({
+      name: 'Triage',
+      tools: [approvalTool],
+      handoffs: [targetAgent],
+    });
+    const localTransport = new FakeTransport();
+    const localSession = new RealtimeSession(sourceAgent, {
+      transport: localTransport,
+    });
+    await localSession.connect({ apiKey: 'test' });
+
+    const approvalRequest = waitForEvent<any[]>(
+      localSession,
+      'tool_approval_requested',
+    );
+    localTransport.emit('function_call', {
+      type: 'function_call',
+      name: 'approve_original_work',
+      callId: 'approval-call',
+      arguments: '{}',
+      responseId: 'approval-response',
+    } as any);
+    const [, approvalAgent, approvalPayload] = await approvalRequest;
+
+    const handoffOutput = localTransport.waitForNextFunctionCallOutput();
+    localTransport.emit('function_call', {
+      type: 'function_call',
+      name: 'transfer_to_Billing',
+      callId: 'approval-handoff-call',
+      arguments: '{}',
+      responseId: 'approval-response',
+    } as any);
+    await handoffOutput;
+    expect(localSession.currentAgent).toBe(targetAgent);
+
+    const toolOutput = localTransport.waitForNextFunctionCallOutput();
+    await localSession.approve(approvalPayload.approvalItem);
+    const [toolCall, output] = await toolOutput;
+
+    expect(approvalAgent).toBe(sourceAgent);
+    expect(toolCall.callId).toBe('approval-call');
+    expect(output).toBe('approved original output');
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('places a server-confirmed first item at the front of local history', async () => {
+    // A corrected first item is re-created with `previous_item_id: 'root'`, and
+    // the server answers with no predecessor. Local history has to agree with
+    // the conversation the server now holds.
+    const localTransport = new FakeTransport();
+    const localSession = new RealtimeSession(new RealtimeAgent({ name: 'A' }), {
+      transport: localTransport,
+    });
+    await localSession.connect({ apiKey: 'test' });
+
+    const message = (
+      itemId: string,
+      text: string,
+      previousItemId?: string | null,
+    ) =>
+      ({
+        itemId,
+        type: 'message',
+        role: 'user',
+        status: 'completed',
+        content: [{ type: 'input_text', text }],
+        ...(previousItemId === undefined ? {} : { previousItemId }),
+      }) as any;
+
+    localTransport.emit('item_update', message('a', 'one'));
+    localTransport.emit('item_update', message('b', 'two', 'a'));
+    localTransport.emit('item_deleted', { itemId: 'a' } as any);
+    localTransport.emit('item_update', message('a', 'one corrected', null));
+
+    await vi.waitFor(() => {
+      expect(localSession.history.map((item) => item.itemId)).toEqual([
+        'a',
+        'b',
+      ]);
+    });
   });
 
   it('calls transport.resetHistory with correct arguments', () => {
@@ -108,6 +426,48 @@ describe('RealtimeSession', () => {
     warnSpy.mockRestore();
   });
 
+  it.each([
+    ['1', null],
+    ['true', null],
+    ['0', { workflow_name: 'test' }],
+  ])(
+    'applies OPENAI_AGENTS_DISABLE_TRACING=%s to Realtime tracing',
+    async (flag, expected) => {
+      vi.stubEnv('OPENAI_AGENTS_DISABLE_TRACING', flag);
+      transport.connectCalls = [];
+      session.options.workflowName = 'test';
+      await session.connect({ apiKey: 'test' });
+      expect(transport.connectCalls[0]?.initialSessionConfig?.tracing).toEqual(
+        expected,
+      );
+    },
+  );
+
+  it('connects with MCP tools when tracing is disabled', async () => {
+    const mcpServer = new FakeMCPServer();
+    const agent = new RealtimeAgent({
+      name: 'MCP',
+      handoffs: [],
+      mcpServers: [mcpServer],
+    });
+    const t = new FakeTransport();
+    const s = new RealtimeSession(agent, {
+      transport: t,
+      tracingDisabled: true,
+    });
+
+    await expect(s.connect({ apiKey: 'test' })).resolves.toBeUndefined();
+
+    expect(mcpServer.listTools).toHaveBeenCalledTimes(1);
+    expect(t.connectCalls[0]?.initialSessionConfig?.tracing).toBeNull();
+    expect(t.connectCalls[0]?.initialSessionConfig?.tools).toEqual([
+      expect.objectContaining({
+        name: 'lookup_account',
+        type: 'function',
+      }),
+    ]);
+  });
+
   it('updates history and emits history_updated', () => {
     const historyEvents: RealtimeItem[][] = [];
     session.on('history_updated', (h) => {
@@ -146,6 +506,26 @@ describe('RealtimeSession', () => {
     expect(transport.closeCalls).toBe(1);
   });
 
+  it('forwards raw transport payloads unchanged', async () => {
+    const payload = {
+      type: 'conversation.created',
+      event_id: 'evt_known',
+      conversation: {
+        id: 'conv_1',
+        provider_nested: { value: true },
+      },
+      provider_top_level: 123,
+    };
+    const forwardedEvent = waitForEvent<[typeof payload]>(
+      session,
+      'transport_event',
+    );
+
+    transport.emit('*', payload);
+
+    await expect(forwardedEvent).resolves.toEqual([payload]);
+  });
+
   it('selects transport based on environment and options', () => {
     const agent = new RealtimeAgent({ name: 'A', handoffs: [] });
 
@@ -168,6 +548,19 @@ describe('RealtimeSession', () => {
     } finally {
       (global as any).RTCPeerConnection = originalPeerConnection;
     }
+  });
+
+  it('rejects invalid realtime pre-approval input guardrail config', () => {
+    const agent = new RealtimeAgent({ name: 'A', handoffs: [] });
+    expect(
+      () =>
+        new RealtimeSession(agent, {
+          transport: new FakeTransport(),
+          toolExecution: { preApprovalInputGuardrails: 'yes' as any },
+        }),
+    ).toThrow(
+      'toolExecution.preApprovalInputGuardrails must be a boolean when provided.',
+    );
   });
 
   it('exposes transport and session state via getters', () => {
@@ -236,6 +629,84 @@ describe('RealtimeSession', () => {
     );
   });
 
+  it('preserves PCM defaults for custom transports and initial configuration', async () => {
+    const transport = new FakeTransport();
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'First' }), {
+      transport,
+    });
+    const initialConfig = await session.getInitialSessionConfig();
+    await session.connect({ apiKey: 'test' });
+    await session.updateAgent(new RealtimeAgent({ name: 'Next' }));
+
+    for (const config of [
+      initialConfig,
+      transport.connectCalls[0].initialSessionConfig!,
+      transport.updateSessionConfigCalls.at(-1)!,
+    ]) {
+      const normalized = toNewSessionConfig(config);
+      expect(normalized.audio?.input?.format).toEqual({
+        type: 'audio/pcm',
+        rate: 24000,
+      });
+      expect(normalized.audio?.output?.format).toEqual({
+        type: 'audio/pcm',
+        rate: 24000,
+      });
+    }
+    session.close();
+  });
+
+  it.each([false, true])(
+    'retains custom transport codecs with partial audio config (explicit input: %s)',
+    async (explicitInput) => {
+      class PcmaTransport extends FakeTransport {
+        getDefaultAudioFormat(): 'g711_alaw' {
+          return 'g711_alaw';
+        }
+      }
+      const transport = new PcmaTransport();
+      const session = new RealtimeSession(
+        new RealtimeAgent({ name: 'First' }),
+        {
+          transport,
+          config: {
+            audio: {
+              ...(explicitInput
+                ? {
+                    input: {
+                      format: { type: 'audio/pcm' as const, rate: 24000 },
+                    },
+                  }
+                : {}),
+              output: { voice: 'verse' },
+            },
+          },
+        },
+      );
+      const initialConfig = await session.getInitialSessionConfig();
+      await session.connect({ apiKey: 'test' });
+      await session.updateAgent(new RealtimeAgent({ name: 'Next' }));
+
+      for (const config of [
+        initialConfig,
+        transport.connectCalls[0].initialSessionConfig!,
+        transport.updateSessionConfigCalls.at(-1)!,
+      ]) {
+        const normalized = toNewSessionConfig(config);
+        expect(normalized.audio?.input?.format).toEqual(
+          explicitInput
+            ? { type: 'audio/pcm', rate: 24000 }
+            : { type: 'audio/pcma' },
+        );
+        expect(normalized.audio?.output?.format).toEqual({
+          type: 'audio/pcma',
+        });
+        expect(normalized.audio?.output?.voice).toBe('verse');
+      }
+      session.close();
+    },
+  );
+
   it('computes initial session config with tracing metadata and prompt', async () => {
     const agent = new RealtimeAgent({
       name: 'A',
@@ -276,7 +747,7 @@ describe('RealtimeSession', () => {
     expect(newHist).toEqual([]);
   });
 
-  it('triggers guardrail and emits feedback', async () => {
+  it('triggers final text guardrail and emits feedback without interrupting audio', async () => {
     const runMock = vi.fn(async () => ({
       guardrail: { name: 'test', version: '1', policyHint: 'bad' },
       output: { tripwireTriggered: true, outputInfo: { r: 'bad' } },
@@ -306,52 +777,190 @@ describe('RealtimeSession', () => {
       },
     } as any);
     const [, , , details] = await guardrailTripped;
-    expect(transport.interruptCalls).toBe(1);
+    expect(transport.interruptCalls).toBe(0);
     expect(transport.sendMessageCalls.at(-1)?.[0]).toContain('blocked');
     expect(details).toEqual({ itemId: '123' });
     vi.restoreAllMocks();
   });
 
-  it('runs tool calls end-to-end and emits lifecycle events', async () => {
-    const transport = new FakeTransport();
-    const echoTool = tool({
-      name: 'echo',
-      description: 'echo tool',
-      parameters: z.object({ message: z.string() }),
-      execute: async ({ message }) => `echo:${message}`,
+  it('derives text response ownership from deltas for generic start events', async () => {
+    const runMock = vi.fn(async (_args: any) => ({
+      guardrail: { name: 'test', version: '1', policyHint: 'bad' },
+      output: { tripwireTriggered: true, outputInfo: { r: 'bad' } },
+    }));
+    vi.spyOn(guardrailModule, 'defineRealtimeOutputGuardrail').mockReturnValue({
+      run: runMock,
+    } as any);
+    const localTransport = new FakeTransport();
+    const sourceAgent = new RealtimeAgent({ name: 'Source', handoffs: [] });
+    const newerAgent = new RealtimeAgent({ name: 'Newer', handoffs: [] });
+    const localSession = new RealtimeSession(sourceAgent, {
+      transport: localTransport,
+      outputGuardrails: [
+        {
+          name: 'test',
+          execute: async () => ({ tripwireTriggered: true }),
+        } as any,
+      ],
+      outputGuardrailSettings: { debounceTextLength: 3 },
     });
-    const agent = new RealtimeAgent({
-      name: 'Tool Agent',
-      tools: [echoTool],
+    await localSession.connect({ apiKey: 'test' });
+
+    localTransport.emit('turn_started', {
+      type: 'response_started',
     });
-    const scenarioSession = new RealtimeSession(agent, { transport });
-    const toolStart = vi.fn();
-    const toolEnd = vi.fn();
-    scenarioSession.on('agent_tool_start', toolStart);
-    scenarioSession.on('agent_tool_end', toolEnd);
-    const agentToolStart = vi.fn();
-    const agentToolEnd = vi.fn();
-    agent.on('agent_tool_start', agentToolStart);
-    agent.on('agent_tool_end', agentToolEnd);
-
-    await scenarioSession.connect({ apiKey: 'test-key' });
-
-    const outputPromise = transport.waitForNextFunctionCallOutput();
-    transport.emit('function_call', {
-      type: 'function_call',
-      name: 'echo',
-      callId: 'call-1',
-      arguments: JSON.stringify({ message: 'hi' }),
+    await localSession.updateAgent(newerAgent);
+    const guardrailTripped = waitForEvent<any[]>(
+      localSession,
+      'guardrail_tripped',
+    );
+    localTransport.emit('output_text_delta', {
+      type: 'output_text_delta',
+      delta: 'bad',
+      itemId: 'item-1',
+      responseId: 'response-1',
     });
 
-    const [toolCall, output, startResponse] = await outputPromise;
-    expect(toolCall.name).toBe('echo');
-    expect(output).toBe('echo:hi');
-    expect(startResponse).toBe(true);
-    expect(toolStart).toHaveBeenCalledTimes(1);
-    expect(toolEnd).toHaveBeenCalledTimes(1);
-    expect(agentToolStart).toHaveBeenCalledTimes(1);
-    expect(agentToolEnd).toHaveBeenCalledTimes(1);
+    const [, eventAgent, , details] = await guardrailTripped;
+    expect(eventAgent).toBe(sourceAgent);
+    expect(details).toEqual({ itemId: 'item-1' });
+    expect(runMock).toHaveBeenCalledTimes(1);
+    expect(runMock.mock.calls[0]?.[0].agent).toBe(sourceAgent);
+    expect(localTransport.sendEventCalls).toContainEqual({
+      type: 'response.cancel',
+      response_id: 'response-1',
+    });
+    expect(localTransport.interruptCalls).toBe(0);
+    expect(localTransport.sendMessageCalls.at(-1)?.[0]).toContain('blocked');
+    vi.restoreAllMocks();
+  });
+
+  it('does not let a stale text guardrail interrupt a newer response', async () => {
+    const resolvers = new Map<
+      string,
+      (result: {
+        guardrail: { name: string; version: string; policyHint: string };
+        output: { tripwireTriggered: boolean; outputInfo: { text: string } };
+      }) => void
+    >();
+    const runMock = vi.fn(
+      async ({ agentOutput }: { agentOutput: unknown }) =>
+        new Promise<any>((resolve) => {
+          resolvers.set(String(agentOutput), resolve);
+        }),
+    );
+    vi.spyOn(guardrailModule, 'defineRealtimeOutputGuardrail').mockReturnValue({
+      run: runMock,
+    } as any);
+    const localTransport = new FakeTransport();
+    const sourceAgent = new RealtimeAgent({ name: 'Source', handoffs: [] });
+    const newerAgent = new RealtimeAgent({ name: 'Newer', handoffs: [] });
+    const localSession = new RealtimeSession(sourceAgent, {
+      transport: localTransport,
+      outputGuardrails: [{ name: 'test', execute: async () => ({}) } as any],
+      outputGuardrailSettings: { debounceTextLength: 1 },
+    });
+    const trippedAgents: unknown[] = [];
+    localSession.on('guardrail_tripped', (_context, agent) => {
+      trippedAgents.push(agent);
+    });
+    await localSession.connect({ apiKey: 'test' });
+
+    localTransport.emit('turn_started', {
+      type: 'response_started',
+      providerData: { response: { id: 'response-a' } },
+    });
+    localTransport.emit('output_text_delta', {
+      type: 'output_text_delta',
+      delta: 'alpha',
+      itemId: 'item-a',
+      responseId: 'response-a',
+    });
+    await vi.waitFor(() => expect(resolvers.has('alpha')).toBe(true));
+
+    await localSession.updateAgent(newerAgent);
+    localTransport.emit('turn_started', {
+      type: 'response_started',
+      providerData: { response: { id: 'response-b' } },
+    });
+    localTransport.emit('output_text_delta', {
+      type: 'output_text_delta',
+      delta: 'bravo',
+      itemId: 'item-b',
+      responseId: 'response-b',
+    });
+    await vi.waitFor(() => expect(resolvers.has('bravo')).toBe(true));
+
+    resolvers.get('bravo')!({
+      guardrail: { name: 'test', version: '1', policyHint: 'bad' },
+      output: { tripwireTriggered: true, outputInfo: { text: 'bravo' } },
+    });
+    await vi.waitFor(() => expect(trippedAgents).toEqual([newerAgent]));
+    expect(localTransport.sendEventCalls).toEqual([
+      { type: 'response.cancel', response_id: 'response-b' },
+    ]);
+    expect(localTransport.sendMessageCalls).toHaveLength(1);
+
+    resolvers.get('alpha')!({
+      guardrail: { name: 'test', version: '1', policyHint: 'bad' },
+      output: { tripwireTriggered: true, outputInfo: { text: 'alpha' } },
+    });
+    await vi.waitFor(() =>
+      expect(trippedAgents).toEqual([newerAgent, sourceAgent]),
+    );
+    expect(localTransport.sendEventCalls).toEqual([
+      { type: 'response.cancel', response_id: 'response-b' },
+    ]);
+    expect(localTransport.sendMessageCalls).toHaveLength(1);
+    expect(localTransport.interruptCalls).toBe(0);
+    vi.restoreAllMocks();
+  });
+
+  it('ignores guardrail results from a closed connection', async () => {
+    let resolveGuardrail!: (result: any) => void;
+    const runMock = vi.fn(
+      async () =>
+        new Promise<any>((resolve) => {
+          resolveGuardrail = resolve;
+        }),
+    );
+    vi.spyOn(guardrailModule, 'defineRealtimeOutputGuardrail').mockReturnValue({
+      run: runMock,
+    } as any);
+    const localTransport = new FakeTransport();
+    const agent = new RealtimeAgent({ name: 'A', handoffs: [] });
+    const localSession = new RealtimeSession(agent, {
+      transport: localTransport,
+      outputGuardrails: [{ name: 'test', execute: async () => ({}) } as any],
+      outputGuardrailSettings: { debounceTextLength: 1 },
+    });
+    const guardrailTripped = vi.fn();
+    localSession.on('guardrail_tripped', guardrailTripped);
+    await localSession.connect({ apiKey: 'test' });
+    localTransport.emit('turn_started', {
+      type: 'response_started',
+      providerData: { response: { id: 'response-1' } },
+    });
+    localTransport.emit('output_text_delta', {
+      type: 'output_text_delta',
+      delta: 'bad',
+      itemId: 'item-1',
+      responseId: 'response-1',
+    });
+    await vi.waitFor(() => expect(runMock).toHaveBeenCalledTimes(1));
+
+    localSession.close();
+    resolveGuardrail({
+      guardrail: { name: 'test', version: '1', policyHint: 'bad' },
+      output: { tripwireTriggered: true, outputInfo: { text: 'bad' } },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(guardrailTripped).not.toHaveBeenCalled();
+    expect(localTransport.sendEventCalls).toHaveLength(0);
+    expect(localTransport.sendMessageCalls).toHaveLength(0);
+    expect(localTransport.interruptCalls).toBe(0);
+    vi.restoreAllMocks();
   });
 
   it('emits assistant transcript on agent_end when a tool call follows', async () => {
@@ -395,6 +1004,66 @@ describe('RealtimeSession', () => {
     expect(sessionAgentEnd.mock.calls[0][2]).toBe(transcript);
     expect(agentAgentEnd).toHaveBeenCalledTimes(1);
     expect(agentAgentEnd.mock.calls[0][1]).toBe(transcript);
+  });
+
+  it('attributes agent_end to the response agent after a handoff', async () => {
+    const transport = new FakeTransport();
+    const targetAgent = new RealtimeAgent({ name: 'Billing' });
+    const sourceAgent = new RealtimeAgent({
+      name: 'Triage',
+      handoffs: [targetAgent],
+    });
+    const scenarioSession = new RealtimeSession(sourceAgent, { transport });
+    const sessionAgentEnd = vi.fn();
+    const sourceAgentEnd = vi.fn();
+    const targetAgentEnd = vi.fn();
+    const transcript = 'I will transfer you to billing.';
+
+    scenarioSession.on('agent_end', sessionAgentEnd);
+    sourceAgent.on('agent_end', sourceAgentEnd);
+    targetAgent.on('agent_end', targetAgentEnd);
+    await scenarioSession.connect({ apiKey: 'test-key' });
+
+    transport.emit('turn_started', {
+      type: 'response_started',
+      providerData: { response: { id: 'source-response' } },
+    });
+    transport.emit('function_call', {
+      type: 'function_call',
+      name: 'transfer_to_Billing',
+      callId: 'handoff-call',
+      arguments: '{}',
+      responseId: 'source-response',
+    } as any);
+
+    await vi.waitFor(() => {
+      expect(scenarioSession.currentAgent).toBe(targetAgent);
+    });
+
+    transport.emit('turn_done', {
+      response: {
+        id: 'source-response',
+        output: [
+          {
+            id: 'msg-1',
+            type: 'message',
+            role: 'assistant',
+            status: 'completed',
+            content: [{ type: 'output_audio', transcript }],
+          },
+        ],
+        usage: new Usage(),
+      },
+    } as any);
+
+    expect(sessionAgentEnd).toHaveBeenCalledWith(
+      expect.anything(),
+      sourceAgent,
+      transcript,
+    );
+    expect(sourceAgentEnd).toHaveBeenCalledWith(expect.anything(), transcript);
+    expect(targetAgentEnd).not.toHaveBeenCalled();
+    expect(scenarioSession.currentAgent).toBe(targetAgent);
   });
 
   it('merges completed audio transcripts into history', async () => {
@@ -502,822 +1171,172 @@ describe('RealtimeSession', () => {
     filterSpy.mockRestore();
   });
 
-  it('propagates errors from handleFunctionCall', async () => {
-    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
-    const errorEvent = waitForEvent<any[]>(session, 'error');
-    transport.emit('function_call', {
-      type: 'function_call',
-      name: 'missing',
-      callId: '1',
-      arguments: '{}',
-    });
-    const [error] = await errorEvent;
-    expect(error.error).toBeInstanceOf(ModelBehaviorError);
-    expect(errorSpy).toHaveBeenCalledWith(
-      'Error handling function call',
-      expect.any(Error),
-    );
-    errorSpy.mockRestore();
-  });
-
-  it('returns a timeout message when a function tool exceeds timeoutMs', async () => {
-    vi.useFakeTimers();
-    const localTransport = new FakeTransport();
-    const timedTool = tool({
-      name: 'timed_tool',
-      description: 'timed tool',
-      parameters: z.object({}),
-      timeoutMs: 5,
-      execute: async () => new Promise(() => {}),
-    });
-    try {
-      const agent = new RealtimeAgent({
-        name: 'A',
-        handoffs: [],
-        tools: [timedTool],
-      });
-      const localSession = new RealtimeSession(agent, {
-        transport: localTransport,
-      });
-      await localSession.connect({ apiKey: 'test' });
-
-      const outputPromise = localTransport.waitForNextFunctionCallOutput();
-      localTransport.emit('function_call', {
-        type: 'function_call',
-        name: 'timed_tool',
-        callId: 'c-timeout',
-        status: 'completed',
-        arguments: '{}',
-      } as any);
-
-      await vi.advanceTimersByTimeAsync(5);
-      const [, output, startResponse] = await outputPromise;
-      expect(output).toBe("Tool 'timed_tool' timed out after 5ms.");
-      expect(startResponse).toBe(true);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('emits an error when timeoutBehavior is raise_exception', async () => {
-    vi.useFakeTimers();
-    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
-    const localTransport = new FakeTransport();
-    const timedTool = tool({
-      name: 'timed_tool',
-      description: 'timed tool',
-      parameters: z.object({}),
-      timeoutMs: 5,
-      timeoutBehavior: 'raise_exception',
-      execute: async () => new Promise(() => {}),
-    });
-    try {
-      const agent = new RealtimeAgent({
-        name: 'A',
-        handoffs: [],
-        tools: [timedTool],
-      });
-      const localSession = new RealtimeSession(agent, {
-        transport: localTransport,
-      });
-      await localSession.connect({ apiKey: 'test' });
-
-      const errorEvent = waitForEvent<any[]>(localSession, 'error');
-      localTransport.emit('function_call', {
-        type: 'function_call',
-        name: 'timed_tool',
-        callId: 'c-timeout-raise',
-        status: 'completed',
-        arguments: '{}',
-      } as any);
-
-      await vi.advanceTimersByTimeAsync(5);
-      const [error] = await errorEvent;
-      expect(error.error).toBeInstanceOf(ToolTimeoutError);
-      expect(localTransport.sendFunctionCallOutputCalls.length).toBe(0);
-    } finally {
-      errorSpy.mockRestore();
-      vi.useRealTimers();
-    }
-  });
-
-  it('applies input tool guardrail rejectContent and skips tool execution', async () => {
-    const localTransport = new FakeTransport();
-    const guardrail = defineToolInputGuardrail({
-      name: 'rejector',
-      run: async () =>
-        ToolGuardrailFunctionOutputFactory.rejectContent('blocked'),
-    });
-    const guardedTool = tool({
-      name: 'guarded',
-      description: 'guarded tool',
-      parameters: z.object({}),
-      execute: vi.fn(async () => 'should-not-run'),
-      inputGuardrails: [guardrail],
-    }) as any;
-    const agent = new RealtimeAgent({
-      name: 'A',
-      handoffs: [],
-      tools: [guardedTool],
-    });
-    const localSession = new RealtimeSession(agent, {
-      transport: localTransport,
-    });
-    await localSession.connect({ apiKey: 'test' });
-
-    const invokeSpy = vi.spyOn(guardedTool, 'invoke');
-
-    const outputPromise = localTransport.waitForNextFunctionCallOutput();
-    localTransport.emit('function_call', {
-      type: 'function_call',
-      name: 'guarded',
-      callId: 'c1',
-      status: 'completed',
-      arguments: '{}',
-    } as any);
-
-    const [, output] = await outputPromise;
-    expect(output).toBe('blocked');
-    expect(invokeSpy).not.toHaveBeenCalled();
-  });
-
-  it('emits error when input tool guardrail throws', async () => {
-    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
-    const localTransport = new FakeTransport();
-    const guardrail = defineToolInputGuardrail({
-      name: 'thrower',
-      run: async () => ToolGuardrailFunctionOutputFactory.throwException(),
-    });
-    const guardedTool = tool({
-      name: 'guarded_throw',
-      description: 'guarded tool',
-      parameters: z.object({}),
-      execute: vi.fn(async () => 'never'),
-      inputGuardrails: [guardrail],
-    }) as any;
-    const agent = new RealtimeAgent({
-      name: 'A',
-      handoffs: [],
-      tools: [guardedTool],
-    });
-    const localSession = new RealtimeSession(agent, {
-      transport: localTransport,
-    });
-    await localSession.connect({ apiKey: 'test' });
-
-    const invokeSpy = vi.spyOn(guardedTool, 'invoke');
-
-    const errorEvent = waitForEvent<any[]>(localSession, 'error');
-    localTransport.emit('function_call', {
-      type: 'function_call',
-      name: 'guarded_throw',
-      callId: 'c2',
-      status: 'completed',
-      arguments: '{}',
-    } as any);
-
-    const [error] = await errorEvent;
-    expect(error.error).toBeInstanceOf(ToolInputGuardrailTripwireTriggered);
-    expect(localTransport.sendFunctionCallOutputCalls.length).toBe(0);
-    expect(invokeSpy).not.toHaveBeenCalled();
-    expect(errorSpy).toHaveBeenCalledWith(
-      'Error handling function call',
-      expect.any(Error),
-    );
-    errorSpy.mockRestore();
-  });
-
-  it('applies output tool guardrail rejectContent and replaces output', async () => {
-    const localTransport = new FakeTransport();
-    const guardrail = defineToolOutputGuardrail({
-      name: 'replace',
-      run: async () =>
-        ToolGuardrailFunctionOutputFactory.rejectContent('redacted'),
-    });
-    const guardedTool = tool({
-      name: 'guarded_output',
-      description: 'guarded tool',
-      parameters: z.object({}),
-      execute: vi.fn(async () => ({ secret: true })),
-      outputGuardrails: [guardrail],
-    }) as any;
-    const agent = new RealtimeAgent({
-      name: 'A',
-      handoffs: [],
-      tools: [guardedTool],
-    });
-    const localSession = new RealtimeSession(agent, {
-      transport: localTransport,
-    });
-    await localSession.connect({ apiKey: 'test' });
-
-    const invokeSpy = vi.spyOn(guardedTool, 'invoke');
-
-    const outputPromise = localTransport.waitForNextFunctionCallOutput();
-    localTransport.emit('function_call', {
-      type: 'function_call',
-      name: 'guarded_output',
-      callId: 'c3',
-      status: 'completed',
-      arguments: '{}',
-    } as any);
-
-    const [, output] = await outputPromise;
-    expect(output).toBe('redacted');
-    expect(invokeSpy).toHaveBeenCalled();
-  });
-
-  it('emits error when output tool guardrail throws', async () => {
-    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
-    const localTransport = new FakeTransport();
-    const guardrail = defineToolOutputGuardrail({
-      name: 'thrower_out',
-      run: async () => ToolGuardrailFunctionOutputFactory.throwException(),
-    });
-    const guardedTool = tool({
-      name: 'guarded_output_throw',
-      description: 'guarded tool',
-      parameters: z.object({}),
-      execute: vi.fn(async () => 'ok'),
-      outputGuardrails: [guardrail],
-    }) as any;
-    const agent = new RealtimeAgent({
-      name: 'A',
-      handoffs: [],
-      tools: [guardedTool],
-    });
-    const localSession = new RealtimeSession(agent, {
-      transport: localTransport,
-    });
-    await localSession.connect({ apiKey: 'test' });
-
-    const invokeSpy = vi.spyOn(guardedTool, 'invoke');
-
-    const errorEvent = waitForEvent<any[]>(localSession, 'error');
-    localTransport.emit('function_call', {
-      type: 'function_call',
-      name: 'guarded_output_throw',
-      callId: 'c4',
-      status: 'completed',
-      arguments: '{}',
-    } as any);
-
-    const [error] = await errorEvent;
-    expect(error.error).toBeInstanceOf(ToolOutputGuardrailTripwireTriggered);
-    expect(localTransport.sendFunctionCallOutputCalls.length).toBe(0);
-    expect(invokeSpy).toHaveBeenCalled();
-    expect(errorSpy).toHaveBeenCalledWith(
-      'Error handling function call',
-      expect.any(Error),
-    );
-    errorSpy.mockRestore();
-  });
-
-  it('approve and reject work with tool and error without', async () => {
-    const agent = new RealtimeAgent({
-      name: 'B',
-      handoffs: [],
-      tools: [TEST_TOOL],
-    });
-    const t = new FakeTransport();
-    const s = new RealtimeSession(agent, { transport: t });
-    await s.connect({ apiKey: 'test' });
-    const toolCall: TransportToolCallEvent = {
-      type: 'function_call',
-      name: 'test',
-      callId: '1',
-      arguments: '{"test":"x"}',
-    };
-    const approval = new RunToolApprovalItem(toolCall as any, agent);
-    await s.approve(approval);
-    await s.reject(approval);
-    expect(t.sendFunctionCallOutputCalls.length).toBe(2);
-    expect(t.sendFunctionCallOutputCalls[0][1]).toBe('Hello World');
-    expect(t.sendFunctionCallOutputCalls[1][1]).toBe('Hello World');
-
-    const agent2 = new RealtimeAgent({ name: 'C', handoffs: [] });
-    const t2 = new FakeTransport();
-    const s2 = new RealtimeSession(agent2, { transport: t2 });
-    await s2.connect({ apiKey: 'test' });
-    const badApproval = new RunToolApprovalItem(toolCall as any, agent2);
-    await expect(s2.approve(badApproval)).rejects.toBeInstanceOf(
-      ModelBehaviorError,
-    );
-    await expect(s2.reject(badApproval)).rejects.toBeInstanceOf(
-      ModelBehaviorError,
-    );
-  });
-
-  it.each([
-    ['approve', false],
-    ['approve', true],
-    ['reject', false],
-    ['reject', true],
-  ] as const)(
-    'rejects stale %s decisions before state changes (always: %s)',
-    async (decision, always) => {
-      const executeA = vi.fn(async () => 'A');
-      const executeB = vi.fn(async () => 'B');
-      const makeTool = (execute: () => Promise<string>) =>
-        tool({
-          name: 'same_name_action',
-          description: 'Synthetic approval test.',
-          parameters: z.object({}),
-          needsApproval: true,
-          execute,
-        });
-      // Identical names must not make different agent instances interchangeable.
-      const agentA = new RealtimeAgent({
-        name: 'SameName',
-        tools: [makeTool(executeA)],
-      });
-      const agentB = new RealtimeAgent({
-        name: 'SameName',
-        tools: [makeTool(executeB)],
-      });
-      const transport = new FakeTransport();
-      const session = new RealtimeSession(agentA, { transport });
-      await session.connect({ apiKey: 'test' });
-      const requested = waitForEvent<any[]>(session, 'tool_approval_requested');
-      transport.emit('function_call', {
-        type: 'function_call',
-        name: 'same_name_action',
-        callId: 'stale-call',
-        arguments: '{}',
-      } as any);
-      const [, , { approvalItem }] = await requested;
-      await session.updateAgent(agentB);
-
-      const result =
-        decision === 'approve'
-          ? session.approve(approvalItem, { alwaysApprove: always })
-          : session.reject(approvalItem, { alwaysReject: always });
-      await expect(result).rejects.toBeInstanceOf(ModelBehaviorError);
-      expect(executeA).not.toHaveBeenCalled();
-      expect(executeB).not.toHaveBeenCalled();
-      expect(transport.sendFunctionCallOutputCalls).toHaveLength(0);
-      expect(
-        session.context.isToolApproved({
-          toolName: 'same_name_action',
-          callId: 'stale-call',
-        }),
-      ).toBeUndefined();
-      expect(
-        session.context.isToolApproved({
-          toolName: 'same_name_action',
-          callId: 'fresh-call',
-        }),
-      ).toBeUndefined();
-
-      const freshApproval = new RunToolApprovalItem(
-        {
-          type: 'function_call',
-          name: 'same_name_action',
-          callId: 'fresh-call',
-          arguments: '{}',
-        },
-        agentB,
-      );
-      await session.approve(freshApproval);
-      expect(executeB).toHaveBeenCalledOnce();
-      expect(executeA).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each([
-    ['approve', 'needsApproval'],
-    ['reject', 'needsApproval'],
-    ['approve', 'toolDiscovery'],
-    ['reject', 'toolDiscovery'],
-  ] as const)(
-    'preserves approval origin across async %s decision during %s',
-    async (decision, boundary) => {
+  it.each(['tools', 'instructions'] as const)(
+    'ignores an agent update still preparing %s when the session reconnects',
+    async (pending) => {
+      let started!: () => void;
       let release!: () => void;
-      const gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      let entered!: () => void;
-      const waiting = new Promise<void>((resolve) => {
-        entered = resolve;
-      });
-      const executeA = vi.fn(async () => 'A');
-      const executeB = vi.fn(async () => 'B');
-      const toolA = tool({
-        name: 'async_action',
-        description: 'Synthetic asynchronous approval test.',
-        parameters: z.object({}),
-        needsApproval: async () => {
-          if (boundary === 'needsApproval') {
-            entered();
-            await gate;
-          }
-          return true;
-        },
-        execute: executeA,
-      });
-      const toolB = tool({
-        name: 'async_action',
-        description: 'Synthetic asynchronous approval test.',
-        parameters: z.object({}),
-        needsApproval: true,
-        execute: executeB,
-      });
-      const agentA = new RealtimeAgent({ name: 'A', tools: [toolA] });
-      const agentB = new RealtimeAgent({ name: 'B', tools: [toolB] });
-      const transport = new FakeTransport();
-      const session = new RealtimeSession(agentA, { transport });
-      await session.connect({ apiKey: 'test' });
-      if (boundary === 'toolDiscovery') {
-        vi.spyOn(agentA, 'getAllTools').mockImplementationOnce(async () => {
-          entered();
-          await gate;
-          return [toolA];
-        });
+      const waiting = new Promise<void>((resolve) => (started = resolve));
+      const released = new Promise<void>((resolve) => (release = resolve));
+      async function pause() {
+        started();
+        await released;
       }
-      const requested = waitForEvent<any[]>(session, 'tool_approval_requested');
-      transport.emit('function_call', {
-        type: 'function_call',
-        name: 'async_action',
-        callId: 'async-call',
-        arguments: '{}',
-      } as any);
-      await waiting;
-      await session.updateAgent(agentB);
-      release();
-      const [, eventAgent, { approvalItem }] = await requested;
-
-      expect(eventAgent).toBe(agentA);
-      expect(approvalItem.agent).toBe(agentA);
-      await expect(session[decision](approvalItem)).rejects.toBeInstanceOf(
-        ModelBehaviorError,
-      );
-      expect(executeA).not.toHaveBeenCalled();
-      expect(executeB).not.toHaveBeenCalled();
-      expect(transport.sendFunctionCallOutputCalls).toHaveLength(0);
-      expect(
-        session.context.isToolApproved({
-          toolName: 'async_action',
-          callId: 'async-call',
-        }),
-      ).toBeUndefined();
-
-      await session.updateAgent(agentA);
-      await session[decision](approvalItem);
-      expect(executeA).toHaveBeenCalledTimes(decision === 'approve' ? 1 : 0);
-      expect(executeB).not.toHaveBeenCalled();
-      expect(transport.sendFunctionCallOutputCalls).toHaveLength(1);
-    },
-  );
-
-  it.each(['approve', 'reject'] as const)(
-    'rejects stale hosted MCP %s decisions before sending a response',
-    async (decision) => {
-      const agentA = new RealtimeAgent({ name: 'A' });
-      const agentB = new RealtimeAgent({ name: 'B' });
+      const initial = new RealtimeAgent({
+        name: 'First',
+        instructions: 'First',
+      });
+      const next = new RealtimeAgent({
+        name: 'Next',
+        instructions: async () => {
+          if (pending === 'instructions') await pause();
+          return 'Next';
+        },
+        tools: [
+          tool({
+            name: 'next_only',
+            description: 'Only available to the next agent',
+            parameters: z.object({}),
+            isEnabled: async () => {
+              if (pending === 'tools') await pause();
+              return true;
+            },
+            execute: async () => 'done',
+          }),
+        ],
+      });
       const transport = new FakeTransport();
-      const session = new RealtimeSession(agentA, { transport });
+      const session = new RealtimeSession(initial, { transport });
       await session.connect({ apiKey: 'test' });
-      const approvalItem = new RunToolApprovalItem(
-        {
-          type: 'hosted_tool_call',
-          id: 'stale-hosted-call',
-          name: 'hosted_action',
-          arguments: '{}',
-          providerData: {
-            itemId: 'stale-hosted-call',
-            serverLabel: 'synthetic-server',
-          },
-        },
-        agentA,
-      );
-      await session.updateAgent(agentB);
+      const updating = session.updateAgent(next);
+      await waiting;
+      session.close();
+      await session.connect({ apiKey: 'test' });
+      release();
+      await updating;
 
-      await expect(session[decision](approvalItem)).rejects.toBeInstanceOf(
-        ModelBehaviorError,
-      );
-      expect(transport.sendMcpResponseCalls).toHaveLength(0);
+      expect(session.currentAgent).toBe(initial);
       expect(
-        session.context.isToolApproved({
-          toolName: 'hosted_action',
-          callId: 'stale-hosted-call',
-        }),
-      ).toBeUndefined();
+        transport.connectCalls.at(-1)?.initialSessionConfig?.instructions,
+      ).toBe('First');
+      expect(transport.updateSessionConfigCalls).toHaveLength(0);
+      session.close();
     },
   );
 
-  it('requests tool approval when no decision exists', async () => {
-    const needsApprovalTool = tool({
-      name: 'needs_approval',
-      description: 'Needs approval tool',
-      parameters: {
-        type: 'object',
-        properties: {},
-        required: [],
-        additionalProperties: false,
+  it('does not apply a handoff that resolves after reconnecting', async () => {
+    let markHandoffStarted: () => void = () => {};
+    let releaseHandoff: () => void = () => {};
+    const handoffStarted = new Promise<void>((resolve) => {
+      markHandoffStarted = resolve;
+    });
+    const handoffReleased = new Promise<void>((resolve) => {
+      releaseHandoff = resolve;
+    });
+    const targetAgent = new RealtimeAgent({ name: 'StaleHandoffTarget' });
+    const delayedHandoff = handoff(targetAgent, {
+      onHandoff: async () => {
+        markHandoffStarted();
+        await handoffReleased;
       },
-      needsApproval: true,
-      execute: vi.fn(async () => 'ok'),
     });
-    const agent = new RealtimeAgent({
-      name: 'ApprovalAgent',
-      handoffs: [],
-      tools: [needsApprovalTool],
+    const sourceAgent = new RealtimeAgent({
+      name: 'StaleHandoffSource',
+      handoffs: [delayedHandoff],
     });
-    const t = new FakeTransport();
-    const s = new RealtimeSession(agent, { transport: t });
-    await s.connect({ apiKey: 'test' });
+    const localTransport = new FakeTransport();
+    const localSession = new RealtimeSession(sourceAgent, {
+      transport: localTransport,
+    });
+    const sessionHandoff = vi.fn();
+    const sourceHandoff = vi.fn();
+    localSession.on('agent_handoff', sessionHandoff);
+    sourceAgent.on('agent_handoff', sourceHandoff);
+    await localSession.connect({ apiKey: 'test' });
 
-    const invokeSpy = vi.spyOn(needsApprovalTool, 'invoke');
-
-    const approvalRequest = waitForEvent<any[]>(s, 'tool_approval_requested');
-    t.emit('function_call', {
+    localTransport.emit('function_call', {
       type: 'function_call',
-      name: 'needs_approval',
-      callId: 'call-1',
+      name: delayedHandoff.toolName,
+      callId: 'stale-handoff-call',
       arguments: '{}',
-      status: 'completed',
+      responseId: 'stale-handoff-response',
     } as any);
+    await handoffStarted;
 
-    const [, , payload] = await approvalRequest;
-    expect(payload.type).toBe('function_approval');
-    expect(payload.tool.name).toBe('needs_approval');
-    expect(t.sendFunctionCallOutputCalls.length).toBe(0);
-    expect(invokeSpy).not.toHaveBeenCalled();
+    localSession.close();
+    await localSession.connect({ apiKey: 'test' });
+    releaseHandoff();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(localSession.currentAgent).toBe(sourceAgent);
+    expect(sessionHandoff).not.toHaveBeenCalled();
+    expect(sourceHandoff).not.toHaveBeenCalled();
+    expect(localTransport.updateSessionConfigCalls).toHaveLength(0);
+    expect(localTransport.sendFunctionCallOutputCalls).toHaveLength(0);
   });
 
-  it('returns a rejection response when approval is denied', async () => {
-    const needsApprovalTool = tool({
-      name: 'needs_approval',
-      description: 'Needs approval tool',
-      parameters: {
-        type: 'object',
-        properties: {},
-        required: [],
-        additionalProperties: false,
-      },
-      needsApproval: true,
-      execute: vi.fn(async () => 'ok'),
+  it('does not apply a handoff after a handoff listener closes the session', async () => {
+    const targetAgent = new RealtimeAgent({ name: 'CloseHandoffTarget' });
+    const localHandoff = handoff(targetAgent);
+    const sourceAgent = new RealtimeAgent({
+      name: 'CloseHandoffSource',
+      handoffs: [localHandoff],
     });
-    const agent = new RealtimeAgent({
-      name: 'ApprovalAgent',
-      handoffs: [],
-      tools: [needsApprovalTool],
+    const localTransport = new FakeTransport();
+    const localSession = new RealtimeSession(sourceAgent, {
+      transport: localTransport,
     });
-    const t = new FakeTransport();
-    const s = new RealtimeSession(agent, { transport: t });
-    await s.connect({ apiKey: 'test' });
+    localSession.on('agent_handoff', () => localSession.close());
+    await localSession.connect({ apiKey: 'test' });
 
-    const toolCall: TransportToolCallEvent = {
+    localTransport.emit('function_call', {
       type: 'function_call',
-      name: 'needs_approval',
-      callId: 'call-2',
+      name: localHandoff.toolName,
+      callId: 'close-handoff-call',
       arguments: '{}',
-    };
-    const approvalItem = new RunToolApprovalItem(toolCall as any, agent);
-    s.context.rejectTool(approvalItem);
-    const invokeSpy = vi.spyOn(needsApprovalTool, 'invoke');
-
-    const outputPromise = t.waitForNextFunctionCallOutput();
-    t.emit('function_call', toolCall as any);
-
-    const [, output, startResponse] = await outputPromise;
-    expect(output).toBe('Tool execution was not approved.');
-    expect(startResponse).toBe(true);
-    expect(invokeSpy).not.toHaveBeenCalled();
-  });
-
-  it('uses toolErrorFormatter message when approval is denied', async () => {
-    const customMessage = 'Tool execution was dismissed. You may retry later.';
-    const needsApprovalTool = tool({
-      name: 'needs_approval',
-      description: 'Needs approval tool',
-      parameters: {
-        type: 'object',
-        properties: {},
-        required: [],
-        additionalProperties: false,
-      },
-      needsApproval: true,
-      execute: vi.fn(async () => 'ok'),
-    });
-    const agent = new RealtimeAgent({
-      name: 'ApprovalAgent',
-      handoffs: [],
-      tools: [needsApprovalTool],
-    });
-    const t = new FakeTransport();
-    const s = new RealtimeSession(agent, {
-      transport: t,
-      toolErrorFormatter: () => customMessage,
-    });
-    await s.connect({ apiKey: 'test' });
-
-    const toolCall: TransportToolCallEvent = {
-      type: 'function_call',
-      name: 'needs_approval',
-      callId: 'call-2b',
-      arguments: '{}',
-    };
-    const approvalItem = new RunToolApprovalItem(toolCall as any, agent);
-    s.context.rejectTool(approvalItem);
-    const invokeSpy = vi.spyOn(needsApprovalTool, 'invoke');
-
-    const outputPromise = t.waitForNextFunctionCallOutput();
-    t.emit('function_call', toolCall as any);
-
-    const [, output, startResponse] = await outputPromise;
-    expect(output).toBe(customMessage);
-    expect(startResponse).toBe(true);
-    expect(invokeSpy).not.toHaveBeenCalled();
-  });
-
-  it('falls back to default rejection response when toolErrorFormatter throws', async () => {
-    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-    const needsApprovalTool = tool({
-      name: 'needs_approval',
-      description: 'Needs approval tool',
-      parameters: {
-        type: 'object',
-        properties: {},
-        required: [],
-        additionalProperties: false,
-      },
-      needsApproval: true,
-      execute: vi.fn(async () => 'ok'),
-    });
-    const agent = new RealtimeAgent({
-      name: 'ApprovalAgent',
-      handoffs: [],
-      tools: [needsApprovalTool],
-    });
-    const t = new FakeTransport();
-    const s = new RealtimeSession(agent, {
-      transport: t,
-      toolErrorFormatter: () => {
-        throw new Error('formatter failed');
-      },
-    });
-    await s.connect({ apiKey: 'test' });
-
-    const toolCall: TransportToolCallEvent = {
-      type: 'function_call',
-      name: 'needs_approval',
-      callId: 'call-2c',
-      arguments: '{}',
-    };
-    const approvalItem = new RunToolApprovalItem(toolCall as any, agent);
-    s.context.rejectTool(approvalItem);
-    const invokeSpy = vi.spyOn(needsApprovalTool, 'invoke');
-
-    const outputPromise = t.waitForNextFunctionCallOutput();
-    t.emit('function_call', toolCall as any);
-
-    const [, output, startResponse] = await outputPromise;
-    expect(output).toBe('Tool execution was not approved.');
-    expect(startResponse).toBe(true);
-    expect(invokeSpy).not.toHaveBeenCalled();
-    expect(warnSpy).toHaveBeenCalledWith(
-      'toolErrorFormatter threw while formatting approval rejection: formatter failed',
-    );
-    warnSpy.mockRestore();
-  });
-
-  it('uses background results without starting a new response', async () => {
-    const backgroundTool = tool({
-      name: 'background_tool',
-      description: 'Background tool',
-      parameters: {
-        type: 'object',
-        properties: {},
-        required: [],
-        additionalProperties: false,
-      },
-      execute: vi.fn(async () => backgroundResult({ ok: true })),
-    });
-    const agent = new RealtimeAgent({
-      name: 'BackgroundAgent',
-      handoffs: [],
-      tools: [backgroundTool],
-    });
-    const t = new FakeTransport();
-    const s = new RealtimeSession(agent, { transport: t });
-    await s.connect({ apiKey: 'test' });
-
-    const outputPromise = t.waitForNextFunctionCallOutput();
-    t.emit('function_call', {
-      type: 'function_call',
-      name: 'background_tool',
-      callId: 'call-3',
-      arguments: '{}',
-      status: 'completed',
+      responseId: 'close-handoff-response',
     } as any);
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
-    const [, output, startResponse] = await outputPromise;
-    expect(output).toBe('{"ok":true}');
-    expect(startResponse).toBe(false);
+    expect(localSession.currentAgent).toBe(sourceAgent);
+    expect(localTransport.sendFunctionCallOutputCalls).toHaveLength(0);
   });
 
-  it('approves hosted tool calls by sending MCP responses', async () => {
-    const agent = new RealtimeAgent({ name: 'MCP', handoffs: [] });
-    const t = new FakeTransport();
-    const s = new RealtimeSession(agent, { transport: t });
-    await s.connect({ apiKey: 'test' });
-    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-
-    const approvalItem = new RunToolApprovalItem(
-      {
-        type: 'hosted_tool_call',
-        name: 'hosted_mcp',
-        arguments: JSON.stringify({ foo: 'bar' }),
-        status: 'in_progress',
-        providerData: {
-          itemId: 'item-1',
-          serverLabel: 'server-1',
-        },
-      } as any,
-      agent,
-    );
-
-    await s.approve(approvalItem, { alwaysApprove: true });
-
-    expect(t.sendMcpResponseCalls.length).toBe(1);
-    expect(t.sendMcpResponseCalls[0][1]).toBe(true);
-    expect(t.sendMcpResponseCalls[0][0]).toMatchObject({
-      type: 'mcp_approval_request',
-      itemId: 'item-1',
-      serverLabel: 'server-1',
-      name: 'hosted_mcp',
-      arguments: { foo: 'bar' },
-      approved: null,
+  it('replays a committed realtime handoff without invoking it twice', async () => {
+    const targetAgent = new RealtimeAgent({ name: 'ReplayTarget' });
+    const sourceAgent = new RealtimeAgent({
+      name: 'ReplaySource',
+      handoffs: [targetAgent],
     });
-    expect(warnSpy).toHaveBeenCalledWith(
-      'Always approving MCP tools is not supported. Use the allowed tools configuration instead.',
-    );
-    warnSpy.mockRestore();
-  });
-
-  it('rejects hosted tool calls by sending MCP responses', async () => {
-    const agent = new RealtimeAgent({ name: 'MCP', handoffs: [] });
-    const t = new FakeTransport();
-    const s = new RealtimeSession(agent, { transport: t });
-    await s.connect({ apiKey: 'test' });
-    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-
-    const approvalItem = new RunToolApprovalItem(
-      {
-        type: 'hosted_tool_call',
-        name: 'hosted_mcp',
-        arguments: JSON.stringify({ foo: 'bar' }),
-        status: 'in_progress',
-        providerData: {
-          itemId: 'item-2',
-          serverLabel: 'server-2',
-        },
-      } as any,
-      agent,
-    );
-
-    await s.reject(approvalItem, { alwaysReject: true });
-
-    expect(t.sendMcpResponseCalls.length).toBe(1);
-    expect(t.sendMcpResponseCalls[0][1]).toBe(false);
-    expect(t.sendMcpResponseCalls[0][0]).toMatchObject({
-      type: 'mcp_approval_request',
-      itemId: 'item-2',
-      serverLabel: 'server-2',
-      name: 'hosted_mcp',
-      arguments: { foo: 'bar' },
-      approved: null,
+    const handoffSpy = vi.fn();
+    sourceAgent.on('agent_handoff', handoffSpy);
+    const localTransport = new FakeTransport();
+    const localSession = new RealtimeSession(sourceAgent, {
+      transport: localTransport,
     });
-    expect(warnSpy).toHaveBeenCalledWith(
-      'Always rejecting MCP tools is not supported. Use the allowed tools configuration instead.',
-    );
-    warnSpy.mockRestore();
-  });
-
-  it('emits tool approval requests for MCP approvals', async () => {
-    const agent = new RealtimeAgent({ name: 'MCP', handoffs: [] });
-    const t = new FakeTransport();
-    const s = new RealtimeSession(agent, { transport: t });
-    await s.connect({ apiKey: 'test' });
-
-    const approvalRequest = waitForEvent<any[]>(s, 'tool_approval_requested');
-    t.emit('mcp_approval_request', {
-      itemId: 'item-3',
-      type: 'mcp_approval_request',
-      serverLabel: 'server-3',
-      name: 'mcp_tool',
-      arguments: { foo: 'bar' },
-      approved: null,
+    await localSession.connect({ apiKey: 'test' });
+    localTransport.emit('turn_started', {
+      type: 'response_started',
+      providerData: { response: { id: 'handoff-replay-response' } },
     });
+    const toolCall: TransportToolCallEvent = {
+      type: 'function_call',
+      name: 'transfer_to_ReplayTarget',
+      callId: 'realtime-handoff-replay',
+      arguments: '{}',
+      responseId: 'handoff-replay-response',
+    };
 
-    const [, , payload] = await approvalRequest;
-    expect(payload.type).toBe('mcp_approval_request');
-    expect(payload.approvalItem.rawItem.type).toBe('hosted_tool_call');
-    expect(payload.approvalItem.rawItem.providerData).toMatchObject({
-      itemId: 'item-3',
-      serverLabel: 'server-3',
-    });
+    const firstOutput = localTransport.waitForNextFunctionCallOutput();
+    localTransport.emit('function_call', toolCall);
+    await firstOutput;
+    const replayOutput = localTransport.waitForNextFunctionCallOutput();
+    localTransport.emit('function_call', toolCall);
+    await replayOutput;
+
+    expect(localSession.currentAgent).toBe(targetAgent);
+    expect(handoffSpy).toHaveBeenCalledTimes(1);
+    expect(localTransport.sendFunctionCallOutputCalls).toHaveLength(2);
   });
 
   it('handles usage and audio interrupted events', () => {

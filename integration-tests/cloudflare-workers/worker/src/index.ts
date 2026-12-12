@@ -17,23 +17,19 @@ export interface Env {
 
 import {
   Agent,
-  BatchTraceProcessor,
-  ConsoleSpanExporter,
   getGlobalTraceProvider,
   getCurrentTrace,
   run,
   Runner,
   setDefaultOpenAIKey,
-  setTraceProcessors,
   withTrace,
 } from '@openai/agents';
-import { aisdk } from '@openai/agents-extensions';
+import { aisdk } from '@openai/agents-extensions/ai-sdk';
 
 export default {
   async fetch(request, env, ctx): Promise<Response> {
     try {
       setDefaultOpenAIKey(env.OPENAI_API_KEY!);
-      setTraceProcessors([new BatchTraceProcessor(new ConsoleSpanExporter())]);
       const url = new URL(request.url);
 
       if (url.pathname === '/aisdk') {
@@ -149,7 +145,7 @@ export default {
       });
     } catch (error) {
       console.error(error);
-      return new Response(String(error), { status: 500 });
+      return new Response('Internal Server Error', { status: 500 });
     } finally {
       // make sure to flush any remaining traces before exiting
       ctx.waitUntil(getGlobalTraceProvider().forceFlush());

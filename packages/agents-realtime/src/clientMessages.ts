@@ -1,8 +1,10 @@
+import type OpenAI from 'openai';
 import {
   JsonObjectSchema,
   ModelSettingsToolChoice,
   Prompt,
 } from '@openai/agents-core/types';
+import type { ProviderData } from '@openai/agents-core/types';
 
 export type RealtimeClientMessage = {
   type: string;
@@ -40,33 +42,31 @@ export type RealtimeAudioFormatDefinition =
  * @deprecated Use a {type: "audio/pcm"} format instead. String shorthands are deprecated.
  */
 export type RealtimeAudioFormatLegacy =
-  | 'pcm16'
-  | 'g711_ulaw'
-  | 'g711_alaw'
-  | (string & {});
+  'pcm16' | 'g711_ulaw' | 'g711_alaw' | (string & {});
 
 // User-facing union (legacy accepted, GA preferred)
 export type RealtimeAudioFormat =
-  | RealtimeAudioFormatLegacy
-  | RealtimeAudioFormatDefinition;
+  RealtimeAudioFormatLegacy | RealtimeAudioFormatDefinition;
 
-export type RealtimeTracingConfig =
-  | {
-      workflow_name?: string;
-      group_id?: string;
-      metadata?: Record<string, any>;
-    }
-  | 'auto';
+export type RealtimeTracingConfig = OpenAI.Realtime.RealtimeTracingConfig;
 
 export type RealtimeInputAudioNoiseReductionConfig = {
   type: 'near_field' | 'far_field' | (string & {});
 };
 
 export type RealtimeInputAudioTranscriptionConfig = {
+  delay?: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+  keywords?: string[];
   language?: string;
+  languages?: string[];
   model?:
+    | 'gpt-transcribe'
+    | 'gpt-live-transcribe'
     | 'gpt-4o-transcribe'
     | 'gpt-4o-mini-transcribe'
+    | 'gpt-4o-mini-transcribe-2025-12-15'
+    | 'gpt-4o-transcribe-diarize'
+    | 'gpt-realtime-whisper'
     | 'whisper-1'
     | (string & {});
   prompt?: string;
@@ -98,8 +98,7 @@ export type RealtimeTurnDetectionConfigCamelCase = {
 };
 
 export type RealtimeTurnDetectionConfig = (
-  | RealtimeTurnDetectionConfigAsIs
-  | RealtimeTurnDetectionConfigCamelCase
+  RealtimeTurnDetectionConfigAsIs | RealtimeTurnDetectionConfigCamelCase
 ) &
   Record<string, any>;
 
@@ -117,8 +116,15 @@ export type RealtimeAudioOutputConfig = {
 };
 
 export type RealtimeAudioConfig = {
-  input?: RealtimeAudioInputConfig;
-  output?: RealtimeAudioOutputConfig;
+  input?: RealtimeAudioInputConfig | null;
+  output?: RealtimeAudioOutputConfig | null;
+};
+
+export type RealtimeReasoningEffort =
+  'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+
+export type RealtimeReasoningConfig = {
+  effort?: RealtimeReasoningEffort;
 };
 
 // Shared/common fields across both config shapes
@@ -127,6 +133,8 @@ export type RealtimeSessionConfigCommon = {
   instructions: string;
   toolChoice: ModelSettingsToolChoice;
   tools: RealtimeToolDefinition[];
+  parallelToolCalls?: boolean;
+  reasoning?: RealtimeReasoningConfig;
   tracing?: RealtimeTracingConfig | null;
   providerData?: Record<string, any>;
   prompt?: Prompt;
@@ -165,8 +173,7 @@ export type RealtimeSessionConfigDeprecated = RealtimeSessionConfigCommon & {
 
 // Union of configs; users should not mix-and-match; runtime converter will normalize
 export type RealtimeSessionConfig =
-  | RealtimeSessionConfigDefinition
-  | RealtimeSessionConfigDeprecated;
+  RealtimeSessionConfigDefinition | RealtimeSessionConfigDeprecated;
 
 function isDefined(
   key:
@@ -174,8 +181,8 @@ function isDefined(
     | keyof RealtimeSessionConfigDeprecated,
   object: Partial<RealtimeSessionConfig>,
 ) {
-  // @ts-expect-error fudging with types here for the index types
-  return key in object && typeof object[key] !== 'undefined';
+  const config = object as Record<PropertyKey, unknown>;
+  return key in config && typeof config[key] !== 'undefined';
 }
 
 function isDeprecatedConfig(
@@ -200,22 +207,24 @@ export function toNewSessionConfig(
   config: Partial<RealtimeSessionConfig>,
 ): Partial<RealtimeSessionConfigDefinition> {
   if (!isDeprecatedConfig(config)) {
-    const inputConfig = config.audio?.input
+    const audioInput = config.audio?.input ?? undefined;
+    const audioOutput = config.audio?.output ?? undefined;
+    const inputConfig = audioInput
       ? {
-          format: normalizeAudioFormat(config.audio.input.format),
-          noiseReduction: config.audio.input.noiseReduction ?? null,
-          transcription: config.audio.input.transcription,
-          turnDetection: config.audio.input.turnDetection,
+          format: normalizeAudioFormat(audioInput?.format),
+          noiseReduction: audioInput?.noiseReduction ?? null,
+          transcription: audioInput?.transcription,
+          turnDetection: audioInput?.turnDetection,
         }
       : undefined;
 
-    const requestedOutputVoice = config.audio?.output?.voice ?? config.voice;
+    const requestedOutputVoice = audioOutput?.voice ?? config.voice;
     const outputConfig =
-      config.audio?.output || typeof requestedOutputVoice !== 'undefined'
+      audioOutput || typeof requestedOutputVoice !== 'undefined'
         ? {
-            format: normalizeAudioFormat(config.audio?.output?.format),
+            format: normalizeAudioFormat(audioOutput?.format),
             voice: requestedOutputVoice,
-            speed: config.audio?.output?.speed,
+            speed: audioOutput?.speed,
           }
         : undefined;
 
@@ -224,6 +233,8 @@ export function toNewSessionConfig(
       instructions: config.instructions,
       toolChoice: config.toolChoice,
       tools: config.tools,
+      parallelToolCalls: config.parallelToolCalls,
+      reasoning: config.reasoning,
       tracing: config.tracing,
       providerData: config.providerData,
       prompt: config.prompt,
@@ -243,6 +254,8 @@ export function toNewSessionConfig(
     instructions: config.instructions,
     toolChoice: config.toolChoice,
     tools: config.tools,
+    parallelToolCalls: config.parallelToolCalls,
+    reasoning: config.reasoning,
     tracing: config.tracing,
     providerData: config.providerData,
     prompt: config.prompt,
@@ -267,8 +280,17 @@ export function normalizeAudioFormat(
   format?: RealtimeAudioFormat | undefined,
 ): RealtimeAudioFormatDefinition | undefined {
   if (!format) return undefined;
-  if (typeof format === 'object')
+  if (typeof format === 'object') {
+    if (
+      format.type === 'audio/pcm' &&
+      typeof format.rate === 'number' &&
+      !Number.isFinite(format.rate)
+    ) {
+      return { type: 'audio/pcm', rate: 24000 };
+    }
+
     return format as RealtimeAudioFormatDefinition;
+  }
   const f = String(format);
   if (f === 'pcm16') return { type: 'audio/pcm', rate: 24000 };
   if (f === 'g711_ulaw') return { type: 'audio/pcmu' };
@@ -289,31 +311,37 @@ export type HostedToolFilter = {
   tool_names?: string[];
 };
 
-// TODO unify this with the core types
-export type HostedMCPToolDefinition = {
-  type: 'mcp';
-  server_label: string;
+export type HostedMCPApprovalFilter = HostedToolFilter & {
+  read_only?: boolean;
+};
+
+type CoreHostedMCPToolDefinition = ProviderData.HostedMCPTool<unknown>;
+type RealtimeHostedMCPSharedFields = Pick<
+  CoreHostedMCPToolDefinition,
+  'type' | 'server_label' | 'headers'
+>;
+
+export type HostedMCPToolDefinition = RealtimeHostedMCPSharedFields & {
   server_url?: string;
-  headers?: Record<string, string>;
   allowed_tools?: string[] | HostedToolFilter;
   require_approval?:
     | 'never'
     | 'always'
     | {
-        never?: HostedToolFilter;
-        always?: HostedToolFilter;
+        never?: HostedMCPApprovalFilter;
+        always?: HostedMCPApprovalFilter;
       };
 };
 
 export type RealtimeToolDefinition =
-  | FunctionToolDefinition
-  | HostedMCPToolDefinition;
+  FunctionToolDefinition | HostedMCPToolDefinition;
 
 // Describes a tool as returned by an MCP server (via mcp_list_tools).
 // Shape mirrors the realtime event payload (with room for extensions).
-export type RealtimeMcpToolInfo = {
-  name: string;
-  description?: string;
-  input_schema?: Record<string, any>;
-  [key: string]: any;
-};
+// Custom transports historically permit omitted input schemas and extra fields.
+export type RealtimeMcpToolInfo = Omit<
+  OpenAI.Realtime.RealtimeMcpListTools.Tool,
+  'input_schema'
+> &
+  Partial<Pick<OpenAI.Realtime.RealtimeMcpListTools.Tool, 'input_schema'>> &
+  Record<string, any>;

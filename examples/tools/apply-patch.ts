@@ -1,14 +1,23 @@
 import os from 'node:os';
 import path from 'node:path';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import {
   Agent,
   run,
   withTrace,
   applyPatchTool,
-  Editor,
-  ApplyPatchOperation,
-  ApplyPatchResult,
+  type Editor,
+  type ApplyPatchOperation,
+  type ApplyPatchResult,
 } from '@openai/agents';
 import { applyDiff } from '@openai/agents';
 import chalk from 'chalk';
@@ -26,8 +35,12 @@ function printDiff(diff: string) {
   }
 }
 
-class WorkspaceEditor implements Editor {
-  constructor(private readonly root: string) {}
+export class WorkspaceEditor implements Editor {
+  private readonly root: string;
+
+  constructor(root: string) {
+    this.root = path.resolve(root);
+  }
 
   async createFile(
     operation: Extract<ApplyPatchOperation, { type: 'create_file' }>,
@@ -64,10 +77,31 @@ class WorkspaceEditor implements Editor {
 
   private async resolve(relativePath: string): Promise<string> {
     const resolved = path.resolve(this.root, relativePath);
-    if (!resolved.startsWith(this.root)) {
+    const relative = path.relative(this.root, resolved);
+    if (
+      relative === '..' ||
+      relative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relative)
+    ) {
       throw new Error(`Operation outside workspace: ${relativePath}`);
     }
-    return resolved;
+    const root = await realpath(this.root);
+    let current = root;
+    for (const segment of relative.split(path.sep).filter(Boolean)) {
+      current = path.join(current, segment);
+      const entry = await lstat(current).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT') return undefined;
+          throw error;
+        },
+      );
+      if (!entry) break;
+      // Reject links, including dangling links, before any file operation.
+      if (entry.isSymbolicLink()) {
+        throw new Error(`Operation outside workspace: ${relativePath}`);
+      }
+    }
+    return path.resolve(root, relative);
   }
 }
 
@@ -112,7 +146,10 @@ async function main() {
 
   const agent = new Agent({
     name: 'Patch Assistant',
-    model: 'gpt-5.2',
+    model: 'gpt-6.2-sol',
+    modelSettings: {
+      reasoning: { effort: 'low' },
+    },
     instructions: `You can edit files inside ${workspaceRoot} using the apply_patch tool.`,
     tools: [
       applyPatchTool({
@@ -150,7 +187,7 @@ async function main() {
       );
       const result2 = await run(
         agent,
-        `<BEGIN_FILES>\n===== tasks.md\n${updatedNotes}\n\n<END_FILES>\nCheck off the last two items from the file.`,
+        `<BEGIN_FILES>\n===== tasks.md\n${updatedNotes}\n\n<END_FILES>\nUse the apply_patch tool to update tasks.md in place. Preserve the existing Markdown structure exactly, keep the \`- [ ]\` checklist prefix style consistent, and check off only the last two items.`,
       );
       console.log(`${chalk.bold('Agent:')} ${chalk.cyan(result2.finalOutput)}`);
     });
@@ -168,7 +205,12 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  main().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}

@@ -55,12 +55,26 @@ export const OutputText = SharedBase.extend({
 
 export type OutputText = z.infer<typeof OutputText>;
 
+export const PromptCacheBreakpoint = z.object({
+  /**
+   * The breakpoint mode. Always `explicit`.
+   */
+  mode: z.literal('explicit'),
+});
+
+export type PromptCacheBreakpoint = z.infer<typeof PromptCacheBreakpoint>;
+
 export const InputText = SharedBase.extend({
   type: z.literal('input_text'),
   /**
    * A text input for example a message from a user
    */
   text: z.string(),
+
+  /**
+   * Marks the exact end of a reusable prompt prefix.
+   */
+  promptCacheBreakpoint: PromptCacheBreakpoint.optional(),
 });
 
 export type InputText = z.infer<typeof InputText>;
@@ -97,6 +111,11 @@ export const InputImage = SharedBase.extend({
    * Future models may add new values, therefore this accepts any string.
    */
   detail: z.string().optional(),
+
+  /**
+   * Marks the exact end of a reusable prompt prefix.
+   */
+  promptCacheBreakpoint: PromptCacheBreakpoint.optional(),
 });
 
 export type InputImage = z.infer<typeof InputImage>;
@@ -125,6 +144,11 @@ export const InputFile = SharedBase.extend({
    * Optional filename metadata when uploading file data inline.
    */
   filename: z.string().optional(),
+
+  /**
+   * Marks the exact end of a reusable prompt prefix.
+   */
+  promptCacheBreakpoint: PromptCacheBreakpoint.optional(),
 });
 
 export type InputFile = z.infer<typeof InputFile>;
@@ -153,6 +177,11 @@ export const AudioContent = SharedBase.extend({
    * The transcript of the audio.
    */
   transcript: z.string().nullable().optional(),
+
+  /**
+   * Marks the exact end of a reusable prompt prefix.
+   */
+  promptCacheBreakpoint: PromptCacheBreakpoint.optional(),
 });
 
 export type AudioContent = z.infer<typeof AudioContent>;
@@ -350,6 +379,11 @@ export const AssistantMessageItem = MessageBase.extend({
   role: z.literal('assistant'),
 
   /**
+   * Whether this assistant message is intermediate commentary or a final answer.
+   */
+  phase: z.enum(['commentary', 'final_answer']).optional(),
+
+  /**
    * The status of the message.
    */
   status: z.enum(['in_progress', 'completed', 'incomplete']),
@@ -415,6 +449,34 @@ export type MessageItem = z.infer<typeof MessageItem>;
 // Tool call types
 // ----------------------------
 
+export const ToolCaller = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('direct') }),
+  z.object({
+    type: z.literal('program'),
+    callerId: z.string(),
+  }),
+]);
+
+export type ToolCaller = z.infer<typeof ToolCaller>;
+
+export const ProgramCallItem = ItemBase.extend({
+  type: z.literal('program'),
+  callId: z.string(),
+  code: z.string(),
+  fingerprint: z.string(),
+});
+
+export type ProgramCallItem = z.infer<typeof ProgramCallItem>;
+
+export const ProgramCallResultItem = ItemBase.extend({
+  type: z.literal('program_output'),
+  callId: z.string(),
+  output: z.string(),
+  status: z.enum(['completed', 'incomplete']),
+});
+
+export type ProgramCallResultItem = z.infer<typeof ProgramCallResultItem>;
+
 export const HostedToolCallItem = ItemBase.extend({
   type: z.literal('hosted_tool_call'),
   /**
@@ -439,6 +501,11 @@ export const HostedToolCallItem = ItemBase.extend({
    * The primary output of the tool call. Additional output might be in the `providerData` field.
    */
   output: z.string().optional(),
+
+  /**
+   * The execution context that invoked the hosted tool.
+   */
+  caller: ToolCaller.optional(),
 });
 
 export type HostedToolCallItem = z.infer<typeof HostedToolCallItem>;
@@ -456,6 +523,11 @@ export const FunctionCallItem = ItemBase.extend({
   name: z.string().describe('The name of the function'),
 
   /**
+   * Optional namespace used to qualify the function name for tool search.
+   */
+  namespace: z.string().optional(),
+
+  /**
    * The status of the function call.
    */
   status: z.enum(['in_progress', 'completed', 'incomplete']).optional(),
@@ -464,9 +536,69 @@ export const FunctionCallItem = ItemBase.extend({
    * The arguments of the function call.
    */
   arguments: z.string(),
+  caller: ToolCaller.optional(),
 });
 
 export type FunctionCallItem = z.infer<typeof FunctionCallItem>;
+
+export const ToolReference = z.object({
+  type: z.literal('tool_reference'),
+  functionName: z.string(),
+  namespace: z.string().optional(),
+});
+
+export type ToolReference = z.infer<typeof ToolReference>;
+
+/**
+ * Tool search outputs may contain tool references or concrete tool definitions.
+ * Preserve the payload as returned so stateless continuation can replay it losslessly.
+ */
+export const ToolSearchOutputTool = z.record(z.string(), z.any());
+
+export type ToolSearchOutputTool = z.infer<typeof ToolSearchOutputTool>;
+
+/**
+ * Tool search call arguments are provider-defined. Hosted tool search uses
+ * `{ paths, query }`, while client-executed tool search can use a custom schema.
+ */
+export const ToolSearchCallArguments = z.unknown();
+
+export type ToolSearchCallArguments = z.infer<typeof ToolSearchCallArguments>;
+
+export const ToolSearchCallItem = ItemBase.extend({
+  type: z.literal('tool_search_call'),
+  call_id: z.string().nullable().optional(),
+  callId: z.string().nullable().optional(),
+  execution: z.enum(['client', 'server']).optional(),
+  arguments: ToolSearchCallArguments,
+  status: z.string().optional(),
+});
+
+export type ToolSearchCallItem = z.infer<typeof ToolSearchCallItem>;
+
+export const ToolSearchOutputItem = ItemBase.extend({
+  /**
+   * SDK-only discovery attribution, excluded from provider requests. Names must identify the
+   * same logical Agent across reused history. Missing or ambiguous ownership requires a new
+   * search; this field does not grant tool execution permissions.
+   */
+  toolSearchAgentName: z.string().optional(),
+  /**
+   * SDK-only hosted MCP namespace identities established when this output was received.
+   * Excluded from provider requests. Older namespace outputs without this provenance
+   * require a new search; explicit MCP descriptors remain usable. This records discovery,
+   * not permission to execute a tool, and never overrides current caller/approval policy.
+   */
+  toolSearchMcpToolNames: z.array(z.string()).optional(),
+  type: z.literal('tool_search_output'),
+  call_id: z.string().nullable().optional(),
+  callId: z.string().nullable().optional(),
+  execution: z.enum(['client', 'server']).optional(),
+  status: z.string().optional(),
+  tools: z.array(ToolSearchOutputTool),
+});
+
+export type ToolSearchOutputItem = z.infer<typeof ToolSearchOutputItem>;
 
 export const ToolCallOutputContent = z.discriminatedUnion('type', [
   ToolOutputText,
@@ -492,6 +624,11 @@ export const FunctionCallResultItem = ItemBase.extend({
   name: z.string().describe('The name of the tool'),
 
   /**
+   * Optional namespace preserved from the originating function call.
+   */
+  namespace: z.string().optional(),
+
+  /**
    * The ID of the tool call. Required to match up the respective tool call result.
    */
   callId: z.string().describe('The ID of the tool call'),
@@ -500,6 +637,7 @@ export const FunctionCallResultItem = ItemBase.extend({
    * The status of the tool call.
    */
   status: z.enum(['in_progress', 'completed', 'incomplete']),
+  caller: ToolCaller.optional(),
 
   /**
    * The output of the tool call.
@@ -531,9 +669,22 @@ export const ComputerUseCallItem = ItemBase.extend({
   status: z.enum(['in_progress', 'completed', 'incomplete']),
 
   /**
-   * The action to be performed by the computer.
+   * The legacy single action to be performed by the computer.
    */
-  action: computerActions,
+  action: computerActions.optional(),
+
+  /**
+   * Batched actions returned by the GA computer tool.
+   */
+  actions: z.array(computerActions).min(1).optional(),
+}).superRefine((value, ctx) => {
+  if (!value.action && (!value.actions || value.actions.length === 0)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'computer_call items must include action or actions.',
+      path: ['action'],
+    });
+  }
 });
 
 export type ComputerUseCallItem = z.infer<typeof ComputerUseCallItem>;
@@ -567,6 +718,7 @@ export const ShellCallItem = ItemBase.extend({
   callId: z.string(),
   status: z.enum(['in_progress', 'completed', 'incomplete']).optional(),
   action: ShellAction,
+  caller: ToolCaller.optional(),
 });
 
 export type ShellCallItem = z.infer<typeof ShellCallItem>;
@@ -594,8 +746,10 @@ export type ShellCallOutputContent = z.infer<typeof ShellCallOutputContent>;
 export const ShellCallResultItem = ItemBase.extend({
   type: z.literal('shell_call_output'),
   callId: z.string(),
+  status: z.enum(['in_progress', 'completed', 'incomplete']).optional(),
   maxOutputLength: z.number().optional(),
   output: z.array(ShellCallOutputContent),
+  caller: ToolCaller.optional(),
 });
 
 export type ShellCallResultItem = z.infer<typeof ShellCallResultItem>;
@@ -614,6 +768,7 @@ export const ApplyPatchOperationUpdateFile = z.object({
   type: z.literal('update_file'),
   path: z.string(),
   diff: z.string(),
+  moveTo: z.string().min(1).optional(),
 });
 
 export type ApplyPatchOperationUpdateFile = z.infer<
@@ -642,6 +797,7 @@ export const ApplyPatchCallItem = ItemBase.extend({
   callId: z.string(),
   status: z.enum(['in_progress', 'completed']),
   operation: ApplyPatchOperation,
+  caller: ToolCaller.optional(),
 });
 
 export type ApplyPatchCallItem = z.infer<typeof ApplyPatchCallItem>;
@@ -651,11 +807,13 @@ export const ApplyPatchCallResultItem = ItemBase.extend({
   callId: z.string(),
   status: z.enum(['completed', 'failed']),
   output: z.string().optional(),
+  caller: ToolCaller.optional(),
 });
 
 export type ApplyPatchCallResultItem = z.infer<typeof ApplyPatchCallResultItem>;
 
 export const ToolCallItem = z.discriminatedUnion('type', [
+  ProgramCallItem,
   ComputerUseCallItem,
   ShellCallItem,
   ApplyPatchCallItem,
@@ -725,7 +883,11 @@ export type UnknownItem = z.infer<typeof UnknownItem>;
 
 export const OutputModelItem = z.discriminatedUnion('type', [
   AssistantMessageItem,
+  ToolSearchCallItem,
+  ToolSearchOutputItem,
   HostedToolCallItem,
+  ProgramCallItem,
+  ProgramCallResultItem,
   FunctionCallItem,
   ComputerUseCallItem,
   ShellCallItem,
@@ -744,7 +906,11 @@ export const ModelItem = z.union([
   UserMessageItem,
   AssistantMessageItem,
   SystemMessageItem,
+  ToolSearchCallItem,
+  ToolSearchOutputItem,
   HostedToolCallItem,
+  ProgramCallItem,
+  ProgramCallResultItem,
   FunctionCallItem,
   ComputerUseCallItem,
   ShellCallItem,
@@ -764,12 +930,67 @@ export type ModelItem = z.infer<typeof ModelItem>;
 // Meta data types
 // ----------------------------
 
+/**
+ * JSON metadata returned by a model provider about token usage.
+ * Narrow individual values to numbers before performing arithmetic.
+ * Each record is limited to 32 container levels and 10,000 total entries.
+ */
+const TokenDetailsRecord = z.record(z.string(), z.json());
+export type TokenDetails = z.infer<typeof TokenDetailsRecord>;
+
+export const TokenDetails: z.ZodType<TokenDetails> = z
+  .unknown()
+  .superRefine((input, ctx) => {
+    // Bound untrusted structure before recursive validation and copying.
+    const pending = [{ value: input, depth: 1 }];
+    let entries = 0;
+    while (pending.length > 0) {
+      const { value, depth } = pending.pop()!;
+      if (typeof value !== 'object' || value === null) {
+        // The JSON schema reports invalid leaves without traversing them.
+        continue;
+      }
+      if (depth > 32) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'Token details exceed 32 levels.',
+        });
+        return;
+      }
+      // Count array slots, including holes, before the JSON parser traverses them.
+      if (Array.isArray(value)) entries += value.length;
+      if (entries > 10_000) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'Token details exceed 10000 entries.',
+        });
+        return;
+      }
+      for (const key in value) {
+        if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+        if (!Array.isArray(value)) entries++;
+        if (entries > 10_000) {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'Token details exceed 10000 entries.',
+          });
+          return;
+        }
+        const child = (value as Record<string, unknown>)[key];
+        if (typeof child === 'object' && child !== null) {
+          pending.push({ value: child, depth: depth + 1 });
+        }
+      }
+    }
+  })
+  .pipe(TokenDetailsRecord);
+
 export const RequestUsageData = z.object({
   inputTokens: z.number(),
   outputTokens: z.number(),
   totalTokens: z.number(),
-  inputTokensDetails: z.record(z.string(), z.number()).optional(),
-  outputTokensDetails: z.record(z.string(), z.number()).optional(),
+  inputTokensDetails: TokenDetails.optional(),
+  outputTokensDetails: TokenDetails.optional(),
   endpoint: z.string().optional(),
 });
 
@@ -780,17 +1001,9 @@ export const UsageData = z.object({
   inputTokens: z.number(),
   outputTokens: z.number(),
   totalTokens: z.number(),
-  inputTokensDetails: z
-    .union([
-      z.record(z.string(), z.number()),
-      z.array(z.record(z.string(), z.number())),
-    ])
-    .optional(),
+  inputTokensDetails: z.union([TokenDetails, z.array(TokenDetails)]).optional(),
   outputTokensDetails: z
-    .union([
-      z.record(z.string(), z.number()),
-      z.array(z.record(z.string(), z.number())),
-    ])
+    .union([TokenDetails, z.array(TokenDetails)])
     .optional(),
   requestUsageEntries: z.array(RequestUsageData).optional(),
 });
@@ -806,6 +1019,10 @@ export type UsageData = z.infer<typeof UsageData>;
  */
 export const StreamEventTextStream = SharedBase.extend({
   type: z.literal('output_text_delta'),
+  /**
+   * The ID of the output item this delta belongs to, when provided by the model.
+   */
+  itemId: z.string().optional(),
   /**
    * The delta text that was streamed by the modelto the user.
    */
@@ -850,6 +1067,11 @@ export const StreamEventResponseCompleted = SharedBase.extend({
     usage: UsageData,
 
     /**
+     * Provider usage captured before SDK normalization, when requested.
+     */
+    rawUsage: z.record(z.string(), z.unknown()).optional(),
+
+    /**
      * The output from the model.
      */
     output: z.array(OutputModelItem),
@@ -867,6 +1089,24 @@ export type StreamEventResponseCompleted = z.infer<
 export const StreamEventGenericItem = SharedBase.extend({
   type: z.literal('model'),
   event: z.any().describe('The event from the model'),
+  /**
+   * Incremental input for a recognized function tool. The completed run item
+   * supplies the final arguments used by the runner.
+   */
+  toolInput: z
+    .discriminatedUnion('type', [
+      z.object({
+        type: z.literal('start'),
+        callId: z.string(),
+        name: z.string(),
+      }),
+      z.object({
+        type: z.literal('delta'),
+        callId: z.string(),
+        delta: z.string(),
+      }),
+    ])
+    .optional(),
 });
 export type StreamEventGenericItem = z.infer<typeof StreamEventGenericItem>;
 

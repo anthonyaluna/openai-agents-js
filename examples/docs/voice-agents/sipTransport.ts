@@ -18,7 +18,7 @@ const agent = new RealtimeAgent({
 });
 
 const sessionOptions: Partial<RealtimeSessionOptions> = {
-  model: 'gpt-realtime',
+  model: 'gpt-realtime-2.1',
   config: {
     audio: {
       input: {

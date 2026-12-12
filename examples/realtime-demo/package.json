@@ -7,15 +7,20 @@
     "build-check": "tsc --noEmit",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "generate-token": "tsx token.ts"
+    "generate-token": "node token.ts"
   },
   "devDependencies": {
-    "typescript": "~5.8.3",
-    "vite": "^6.4.1"
+    "typescript": "~6.0.3",
+    "vite": "^8.4.0"
   },
   "dependencies": {
     "@openai/agents-realtime": "workspace:*",
-    "@tailwindcss/vite": "^4.1.7",
-    "tailwindcss": "^4.1.7"
+    "@tailwindcss/vite": "^4.3.5",
+    "openai": "^7.71.0",
+    "tailwindcss": "^4.3.5",
+    "zod": "^4.6.7"
+  },
+  "engines": {
+    "node": "^22.18.0 || ^24.0.0 || >=26.0.0"
   }
 }

@@ -6,6 +6,7 @@ import {
   OutputGuardrailMetadata,
   OutputGuardrailFunctionArgs,
 } from '@openai/agents-core';
+import { toSmartString } from '@openai/agents-core/utils';
 
 export interface RealtimeOutputGuardrailSettings {
   /**
@@ -40,7 +41,8 @@ export interface RealtimeGuardrailMetadata extends OutputGuardrailMetadata {
 }
 
 export interface RealtimeOutputGuardrailDefinition
-  extends OutputGuardrailDefinition<RealtimeGuardrailMetadata>,
+  extends
+    OutputGuardrailDefinition<RealtimeGuardrailMetadata>,
     RealtimeGuardrailMetadata {
   run(
     args: OutputGuardrailFunctionArgs<unknown>,
@@ -66,6 +68,15 @@ export function defineRealtimeOutputGuardrail({
   };
 }
 
+export function formatRealtimeGuardrailOutputInfo(outputInfo: unknown): string {
+  const normalizedOutputInfo = outputInfo ?? {};
+  try {
+    return JSON.stringify(normalizedOutputInfo) ?? '{}';
+  } catch {
+    return toSmartString(normalizedOutputInfo);
+  }
+}
+
 /**
  * Generates a message that informs the model about why the guardrail was triggered and to
  * correct the behavior.
@@ -74,9 +85,9 @@ export function getRealtimeGuardrailFeedbackMessage(
   result: OutputGuardrailResult<RealtimeGuardrailMetadata>,
 ) {
   return `
-⚠️ Your last answer was blocked. 
-Failed Guardrail Reason: ${result.guardrail.policyHint}. 
-Failure Details: ${JSON.stringify(result.output.outputInfo ?? {})}. 
+⚠️ Your last answer was blocked.
+Failed Guardrail Reason: ${result.guardrail.policyHint}.
+Failure Details: ${formatRealtimeGuardrailOutputInfo(result.output.outputInfo)}.
 Please respond again following policy. Apologize for not being able to answer the question (while avoiding the specific reason) and divert discussion back to an approved topic immediately and not invite more discussion.
 `.trim();
 }

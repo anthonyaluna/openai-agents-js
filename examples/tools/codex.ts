@@ -95,9 +95,7 @@ async function onCodexStream(payload: CodexToolStreamEvent): Promise<void> {
 
 async function main(): Promise<void> {
   const traceId = generateTraceId();
-  log(
-    `View trace: https://platform.openai.com/traces/trace?trace_id=${traceId}`,
-  );
+  log(`View trace: https://platform.openai.com/logs/trace?trace_id=${traceId}`);
 
   await withTrace(
     'Codex tool example',
@@ -116,7 +114,7 @@ async function main(): Promise<void> {
       const codex = codexTool({
         sandboxMode: 'workspace-write',
         defaultThreadOptions: {
-          model: 'gpt-5.2-codex',
+          model: 'gpt-5.4',
           modelReasoningEffort: 'low',
           networkAccessEnabled: true,
           webSearchEnabled: false,
@@ -146,11 +144,11 @@ async function main(): Promise<void> {
       log(String(result1.finalOutput ?? ''));
 
       log(
-        'Using $test-coverage-improver skill to analyze the test coverage of the project and improve it...',
+        'Using the codex tool to inspect the workspace and find the Agent implementation...',
       );
       const result2 = await run(
         agent,
-        'You must use `$test-coverage-improver` skill to analyze the test coverage of the project and improve it.',
+        'Use the codex tool to inspect this workspace. Find the main source file that defines the Agent class and summarize its location in one sentence.',
       );
       log(String(result2.finalOutput ?? ''));
     },

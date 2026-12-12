@@ -1,6 +1,7 @@
 import type {
   ChatCompletionAssistantMessageParam,
   ChatCompletionContentPart,
+  ChatCompletionContentPartInputAudio,
   ChatCompletionMessageParam,
   ChatCompletionTool,
   ChatCompletionToolChoiceOption,
@@ -12,6 +13,20 @@ import {
   protocol,
   UserError,
 } from '@openai/agents-core';
+import { getProviderDataWithoutReservedKeys } from './utils/providerData';
+import logger from './logger';
+
+const CHAT_COMPLETIONS_FUNCTION_NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
+const OMITTED_TOOL_OUTPUT_PLACEHOLDER = '[tool output omitted]';
+
+type ItemsToMessagesOptions = {
+  strictFeatureValidation?: boolean;
+};
+
+type ChatCompletionAssistantMessageWithReasoning =
+  ChatCompletionAssistantMessageParam & {
+    reasoning?: string;
+  };
 
 export function convertToolChoice(
   toolChoice: 'auto' | 'required' | 'none' | (string & {}) | undefined | null,
@@ -26,6 +41,46 @@ export function convertToolChoice(
   };
 }
 
+export function getCompatibleToolChoice(
+  toolChoice: 'auto' | 'required' | 'none' | (string & {}) | undefined | null,
+  tools: ChatCompletionTool[],
+): ChatCompletionToolChoiceOption | undefined {
+  const converted = convertToolChoice(toolChoice);
+  if (converted == undefined || converted === 'auto' || converted === 'none') {
+    return converted;
+  }
+
+  if (converted === 'required') {
+    if (tools.length === 0) {
+      throw new UserError(
+        'modelSettings.toolChoice="required" requires at least one available tool in Chat Completions mode.',
+      );
+    }
+    return converted;
+  }
+
+  if (typeof converted !== 'object' || !('function' in converted)) {
+    return converted;
+  }
+
+  const availableToolNames = new Set(
+    tools
+      .map((tool) =>
+        tool.type === 'function' && 'function' in tool
+          ? tool.function.name
+          : undefined,
+      )
+      .filter((name): name is string => typeof name === 'string'),
+  );
+  if (!availableToolNames.has(converted.function.name)) {
+    throw new UserError(
+      `modelSettings.toolChoice="${converted.function.name}" does not match any available tool or handoff in Chat Completions mode.`,
+    );
+  }
+
+  return converted;
+}
+
 export function extractAllAssistantContent(
   content: protocol.AssistantMessageItem['content'],
 ): string | ChatCompletionAssistantMessageParam['content'] {
@@ -38,13 +93,16 @@ export function extractAllAssistantContent(
       out.push({
         type: 'text',
         text: c.text,
-        ...c.providerData,
+        ...getProviderDataWithoutReservedKeys(c.providerData, ['type', 'text']),
       });
     } else if (c.type === 'refusal') {
       out.push({
         type: 'refusal',
         refusal: c.refusal,
-        ...c.providerData,
+        ...getProviderDataWithoutReservedKeys(c.providerData, [
+          'type',
+          'refusal',
+        ]),
       });
     } else if (c.type === 'audio' || c.type === 'image') {
       // ignoring audio as it is handled on the assistant message level
@@ -67,7 +125,14 @@ export function extractAllUserContent(
   const out: ChatCompletionContentPart[] = [];
   for (const c of content) {
     if (c.type === 'input_text') {
-      out.push({ type: 'text', text: c.text, ...c.providerData });
+      out.push({
+        type: 'text',
+        text: c.text,
+        ...(c.promptCacheBreakpoint
+          ? { prompt_cache_breakpoint: c.promptCacheBreakpoint }
+          : {}),
+        ...getProviderDataWithoutReservedKeys(c.providerData, ['type', 'text']),
+      });
     } else if (c.type === 'input_image') {
       // The Chat Completions API only accepts image URLs. If we see a file reference we reject it
       // early so callers get an actionable error instead of a cryptic API response.
@@ -83,13 +148,29 @@ export function extractAllUserContent(
           `Only image URLs are supported for input_image: ${JSON.stringify(c)}`,
         );
       }
-      const { image_url, ...rest } = c.providerData || {};
+      const rest = getProviderDataWithoutReservedKeys(c.providerData, [
+        'type',
+        'image_url',
+      ]);
+      const imageUrl = getProviderDataWithoutReservedKeys(
+        c.providerData?.image_url,
+        ['url'],
+      );
       out.push({
         type: 'image_url',
         image_url: {
           url: imageSource,
-          ...image_url,
+          // Honor the top-level `detail` field, matching the Responses path
+          // (openaiResponsesModel) and the Python SDK. `providerData.image_url.detail`
+          // still takes precedence (spread last) to preserve existing behavior.
+          ...(c.detail !== undefined
+            ? { detail: c.detail as 'auto' | 'low' | 'high' }
+            : {}),
+          ...imageUrl,
         },
+        ...(c.promptCacheBreakpoint
+          ? { prompt_cache_breakpoint: c.promptCacheBreakpoint }
+          : {}),
         ...rest,
       });
     } else if (c.type === 'input_file') {
@@ -121,20 +202,55 @@ export function extractAllUserContent(
         file.filename = c.providerData.filename;
       }
 
-      const { filename: _filename, ...rest } = c.providerData || {};
+      const rest = getProviderDataWithoutReservedKeys(c.providerData, [
+        'type',
+        'file',
+        'filename',
+      ]);
       out.push({
         type: 'file',
         file,
+        ...(c.promptCacheBreakpoint
+          ? { prompt_cache_breakpoint: c.promptCacheBreakpoint }
+          : {}),
         ...rest,
       });
     } else if (c.type === 'audio') {
-      const { input_audio, ...rest } = c.providerData || {};
+      if (typeof c.audio !== 'string') {
+        throw new UserError(
+          `Chat Completions only supports inline audio data for input_audio: ${JSON.stringify(c)}`,
+        );
+      }
+      const inputAudioFormat =
+        c.format === 'wav' || c.format === 'mp3'
+          ? c.format
+          : c.providerData?.input_audio?.format === 'wav' ||
+              c.providerData?.input_audio?.format === 'mp3'
+            ? c.providerData.input_audio.format
+            : undefined;
+      if (!inputAudioFormat) {
+        throw new UserError(
+          `Chat Completions input_audio requires format "wav" or "mp3": ${JSON.stringify(c)}`,
+        );
+      }
+      const rest = getProviderDataWithoutReservedKeys(c.providerData, [
+        'type',
+        'input_audio',
+      ]);
+      const inputAudio = getProviderDataWithoutReservedKeys(
+        c.providerData?.input_audio,
+        ['data', 'format'],
+      );
       out.push({
         type: 'input_audio',
         input_audio: {
           data: c.audio,
-          ...input_audio,
-        },
+          format: inputAudioFormat,
+          ...inputAudio,
+        } as ChatCompletionContentPartInputAudio['input_audio'],
+        ...(c.promptCacheBreakpoint
+          ? { prompt_cache_breakpoint: c.promptCacheBreakpoint }
+          : {}),
         ...rest,
       });
     } else {
@@ -159,12 +275,19 @@ function isMessageItem(item: protocol.ModelItem): item is protocol.MessageItem {
 
 export function itemsToMessages(
   items: ModelRequest['input'],
+  options: ItemsToMessagesOptions = {},
 ): ChatCompletionMessageParam[] {
   if (typeof items === 'string') {
     return [{ role: 'user', content: items }];
   }
   const result: ChatCompletionMessageParam[] = [];
-  let currentAssistantMsg: ChatCompletionAssistantMessageParam | null = null;
+  const fileSearches = new Map<
+    ChatCompletionAssistantMessageParam,
+    Set<string>
+  >();
+  let currentAssistantMsg: ChatCompletionAssistantMessageWithReasoning | null =
+    null;
+  let pendingAssistantFunctionCallProviderData: Record<string, unknown> = {};
   const flushAssistantMessage = () => {
     if (currentAssistantMsg) {
       if (
@@ -176,6 +299,7 @@ export function itemsToMessages(
       result.push(currentAssistantMsg);
       currentAssistantMsg = null;
     }
+    pendingAssistantFunctionCallProviderData = {};
   };
   const ensureAssistantMessage = () => {
     if (!currentAssistantMsg) {
@@ -187,15 +311,76 @@ export function itemsToMessages(
     }
     return currentAssistantMsg;
   };
+  // A reasoning item is emitted right before the assistant message it belongs
+  // to, so hand its reasoning back to that message instead of flushing an
+  // assistant turn that carries no content and no tool calls.
+  const takeReasoningOnlyAssistantMessage = () => {
+    const pending: ChatCompletionAssistantMessageWithReasoning | null =
+      currentAssistantMsg;
+    if (
+      !pending ||
+      pending.content !== null ||
+      (pending.tool_calls && pending.tool_calls.length > 0) ||
+      !('reasoning' in pending)
+    ) {
+      return undefined;
+    }
+    currentAssistantMsg = null;
+    return pending;
+  };
   for (const item of items) {
     if (isMessageItem(item)) {
       const { content, role, providerData } = item;
-      flushAssistantMessage();
+      const pendingAssistantToolCallMessage =
+        role === 'assistant' &&
+        currentAssistantMsg?.content === null &&
+        currentAssistantMsg.tool_calls &&
+        currentAssistantMsg.tool_calls.length > 0
+          ? currentAssistantMsg
+          : undefined;
+      const pendingReasoningMsg =
+        role === 'assistant' && !pendingAssistantToolCallMessage
+          ? takeReasoningOnlyAssistantMessage()
+          : undefined;
+      if (!pendingAssistantToolCallMessage) {
+        flushAssistantMessage();
+      }
       if (role === 'assistant') {
-        const assistant: ChatCompletionAssistantMessageParam = {
+        const phase = item.phase ?? providerData?.phase;
+        if (typeof phase !== 'undefined' && phase !== null) {
+          if (phase !== 'commentary' && phase !== 'final_answer') {
+            throw new UserError(
+              `Invalid assistant message phase: ${JSON.stringify(phase)}. Expected "commentary" or "final_answer".`,
+            );
+          }
+
+          const message =
+            'Assistant message phase is not supported by the Chat Completions API. Use the Responses API to preserve assistant message phases.';
+          if (options.strictFeatureValidation) {
+            throw new UserError(message);
+          }
+          logger.warn(`${message} The phase will be dropped.`);
+        }
+        const assistant: ChatCompletionAssistantMessageWithReasoning = {
           role: 'assistant',
           content: extractAllAssistantContent(content),
-          ...providerData,
+          ...(typeof (
+            pendingReasoningMsg?.reasoning ??
+            pendingAssistantToolCallMessage?.reasoning
+          ) === 'string'
+            ? {
+                reasoning:
+                  pendingReasoningMsg?.reasoning ??
+                  pendingAssistantToolCallMessage?.reasoning,
+              }
+            : {}),
+          ...getProviderDataWithoutReservedKeys(providerData, [
+            'role',
+            'content',
+            'tool_calls',
+            'audio',
+            'phase',
+          ]),
         };
 
         if (Array.isArray(content)) {
@@ -208,49 +393,93 @@ export function itemsToMessages(
           }
         }
 
-        result.push(assistant);
+        if (pendingAssistantToolCallMessage) {
+          // A streamed turn may place its function calls before its assistant
+          // message. Keep the pending tool calls on the same Chat Completions
+          // assistant message instead of emitting two consecutive assistants.
+          // Reapply function-call provider data last so streamed and
+          // non-streamed orderings preserve the released message-first
+          // precedence for overlapping provider extension fields.
+          Object.assign(
+            pendingAssistantToolCallMessage,
+            assistant,
+            pendingAssistantFunctionCallProviderData,
+          );
+        } else {
+          // Keep the assistant message pending so following tool calls from the
+          // same turn can attach before the next turn boundary flushes it.
+          currentAssistantMsg = assistant;
+        }
       } else if (role === 'user') {
         result.push({
           role,
           content: extractAllUserContent(content),
-          ...providerData,
+          ...getProviderDataWithoutReservedKeys(providerData, [
+            'role',
+            'content',
+            'phase',
+          ]),
         });
       } else if (role === 'system') {
         result.push({
           role: 'system',
           content: content,
-          ...providerData,
+          ...getProviderDataWithoutReservedKeys(providerData, [
+            'role',
+            'content',
+            'phase',
+          ]),
         });
       }
     } else if (item.type === 'reasoning') {
+      if (currentAssistantMsg?.content !== null) {
+        // A reasoning item starts the next assistant turn. Do not let a
+        // completed content-bearing assistant message absorb its reasoning or
+        // following tool calls while waiting for a later flush boundary.
+        flushAssistantMessage();
+      }
       const asst = ensureAssistantMessage();
-      // @ts-expect-error - reasoning is not supported in the official Chat Completion API spec
-      // this is handling third party providers that support reasoning
+      // Some third-party providers support reasoning on assistant messages even
+      // though it is not part of the official Chat Completions API type.
       asst.reasoning = item.rawContent?.[0]?.text;
       continue;
     } else if (item.type === 'hosted_tool_call') {
       if (item.name === 'file_search_call') {
         const asst = ensureAssistantMessage();
         const toolCalls = asst.tool_calls ?? [];
-        const fileSearch = item;
-        const { function: functionData, ...rest } =
-          fileSearch.providerData ?? {};
+        const id = item.id ?? '';
+        const searchIds = fileSearches.get(asst) ?? new Set<string>();
+        searchIds.add(id);
+        fileSearches.set(asst, searchIds);
+        const { function: functionData, ...rest } = item.providerData ?? {};
         const { arguments: argumentData, ...remainingFunctionData } =
           functionData ?? {};
 
         toolCalls.push({
-          id: fileSearch.id || '',
+          id,
           type: 'function',
           function: {
             name: 'file_search_call',
             arguments: JSON.stringify({
-              queries: fileSearch.providerData?.queries ?? [],
-              status: fileSearch.status,
-              ...argumentData,
+              queries: item.providerData?.queries ?? [],
+              status: item.status,
+              ...getProviderDataWithoutReservedKeys(argumentData, [
+                'queries',
+                'status',
+              ]),
             }),
-            ...remainingFunctionData,
+            ...getProviderDataWithoutReservedKeys(remainingFunctionData, [
+              'name',
+              'arguments',
+            ]),
           },
-          ...rest,
+          ...getProviderDataWithoutReservedKeys(rest, [
+            'id',
+            'type',
+            'function',
+            'queries',
+            'results',
+          ]),
         });
         asst.tool_calls = toolCalls;
         continue;
@@ -272,32 +501,89 @@ export function itemsToMessages(
         'Computer use calls are not supported for chat completions. Got item: ' +
           JSON.stringify(item),
       );
+    } else if (
+      item.type === 'tool_search_call' ||
+      item.type === 'tool_search_output'
+    ) {
+      throw new UserError(
+        'Tool search items are not supported for chat completions. Please use the Responses API when replaying tool search history.',
+      );
     } else if (item.type === 'function_call') {
+      if (item.caller?.type === 'program') {
+        throw new UserError(
+          'Programmatic Tool Calling history is not supported for chat completions. Please use the Responses API.',
+        );
+      }
+      const hasQualifiedOrInvalidName =
+        typeof item.name === 'string' &&
+        !CHAT_COMPLETIONS_FUNCTION_NAME_PATTERN.test(item.name);
+      if (
+        hasQualifiedOrInvalidName ||
+        (typeof item.namespace === 'string' && item.namespace.trim().length > 0)
+      ) {
+        throw new UserError(
+          'Namespaced function call history is not supported for chat completions. Please use the Responses API when replaying namespaced tool calls.',
+        );
+      }
       const asst = ensureAssistantMessage();
       const toolCalls = asst.tool_calls ?? [];
       const funcCall = item;
+      const toolCallProviderData = getProviderDataWithoutReservedKeys(
+        funcCall.providerData,
+        ['id', 'type', 'function', 'role', 'content', 'tool_calls', 'audio'],
+      );
+      const functionProviderData = getProviderDataWithoutReservedKeys(
+        funcCall.providerData?.function,
+        ['name', 'arguments'],
+      );
+      const assistantProviderData = getProviderDataWithoutReservedKeys(
+        funcCall.providerData,
+        ['role', 'content', 'tool_calls', 'audio', 'id', 'type', 'function'],
+      );
       toolCalls.push({
         id: funcCall.callId,
         type: 'function',
         function: {
           name: funcCall.name,
           arguments: funcCall.arguments ?? '{}',
+          ...functionProviderData,
         },
+        ...toolCallProviderData,
       });
       asst.tool_calls = toolCalls;
-      Object.assign(asst, funcCall.providerData);
+      Object.assign(
+        pendingAssistantFunctionCallProviderData,
+        assistantProviderData,
+      );
+      Object.assign(asst, assistantProviderData);
     } else if (item.type === 'function_call_result') {
+      if (item.caller?.type === 'program') {
+        throw new UserError(
+          'Programmatic Tool Calling history is not supported for chat completions. Please use the Responses API.',
+        );
+      }
       flushAssistantMessage();
       const funcOutput = item;
-      const toolContent = normalizeFunctionCallOutputForChat(funcOutput.output);
+      const toolContent = normalizeFunctionCallOutputForChat(
+        funcOutput.output,
+        options,
+      );
 
       result.push({
         role: 'tool',
         tool_call_id: funcOutput.callId,
         content: toolContent,
-        ...funcOutput.providerData,
+        ...getProviderDataWithoutReservedKeys(funcOutput.providerData, [
+          'role',
+          'tool_call_id',
+          'content',
+        ]),
       });
     } else if (item.type === 'unknown') {
+      // An unknown provider item ends the current assistant turn. Flushing here
+      // keeps it in history order and stops reasoning from carrying across it
+      // to an assistant message it does not belong to.
+      flushAssistantMessage();
       result.push({
         ...item.providerData,
       } as any);
@@ -305,30 +591,73 @@ export function itemsToMessages(
       throw new UserError(
         'Compaction items are not supported for chat completions. Please use the Responses API when working with compaction.',
       );
+    } else if (item.type === 'program' || item.type === 'program_output') {
+      throw new UserError(
+        'Programmatic Tool Calling history is not supported for chat completions. Please use the Responses API.',
+      );
     } else {
       const exhaustive = item satisfies never; // ensures that the type is exhaustive
       throw new Error(`Unknown item type: ${JSON.stringify(exhaustive)}`);
     }
   }
   flushAssistantMessage();
-  return result;
+  if (!fileSearches.size) return result;
+
+  // Hosted searches have no separate output. Complete the assistant's reply
+  // group without forwarding retrieved files or duplicating explicit replies.
+  const paired: ChatCompletionMessageParam[] = [];
+  for (let i = 0; i < result.length; i++) {
+    const message = result[i];
+    paired.push(message);
+    if (message.role !== 'assistant') continue;
+    const searchIds = fileSearches.get(message);
+    if (!searchIds) continue;
+
+    const replies = new Map<string, number>();
+    for (let j = i + 1; j < result.length; j++) {
+      const reply = result[j];
+      if (reply.role !== 'tool') break;
+      replies.set(reply.tool_call_id, j);
+    }
+    for (const call of message.tool_calls ?? []) {
+      const replyIndex = replies.get(call.id);
+      if (replyIndex !== undefined) {
+        // Keep existing replies in their original order.
+        while (i < replyIndex) paired.push(result[++i]);
+      } else if (searchIds.has(call.id)) {
+        paired.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: OMITTED_TOOL_OUTPUT_PLACEHOLDER,
+        });
+      }
+    }
+  }
+  return paired;
 }
 
 function normalizeFunctionCallOutputForChat(
   output: protocol.FunctionCallResultItem['output'],
+  options: ItemsToMessagesOptions,
 ): string {
   if (typeof output === 'string') {
     return output;
   }
 
   if (Array.isArray(output)) {
-    const textOnly = output.every((item) => item.type === 'input_text');
-    if (!textOnly) {
+    const textItems = output.filter((item) => item.type === 'input_text');
+
+    if (textItems.length === 0) {
+      return handleEmptyOrNonTextToolOutput(options);
+    }
+
+    if (options.strictFeatureValidation && textItems.length !== output.length) {
       throw new UserError(
         'Only text tool outputs are supported for chat completions.',
       );
     }
-    return output.map((item) => item.text).join('');
+
+    return textItems.map((item) => item.text).join('');
   }
 
   if (
@@ -339,10 +668,30 @@ function normalizeFunctionCallOutputForChat(
     return output.text;
   }
 
+  if (isRecord(output) && (output.type === 'image' || output.type === 'file')) {
+    return handleEmptyOrNonTextToolOutput(options);
+  }
+
   throw new UserError(
     'Only text tool outputs are supported for chat completions. Got item: ' +
       JSON.stringify(output),
   );
+}
+
+function handleEmptyOrNonTextToolOutput(
+  options: ItemsToMessagesOptions,
+): string {
+  const message =
+    'Chat Completions tool outputs cannot be empty or contain only non-text content.';
+
+  if (options.strictFeatureValidation) {
+    throw new UserError(message);
+  }
+
+  logger.warn(
+    `${message} Replacing the tool output with a placeholder; enable strict feature validation to raise an error instead.`,
+  );
+  return OMITTED_TOOL_OUTPUT_PLACEHOLDER;
 }
 
 function isRecord(value: unknown): value is Record<string, any> {

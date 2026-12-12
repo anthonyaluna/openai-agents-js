@@ -1,21 +1,22 @@
 import { Agent, run, hostedMcpTool, withTrace } from '@openai/agents';
 
 async function main(verbose: boolean, stream: boolean): Promise<void> {
-  withTrace('Hosted MCP Example', async () => {
+  await withTrace('Hosted MCP Example', async () => {
     const agent = new Agent({
       name: 'MCP Assistant',
+      model: 'gpt-6.2-sol',
       instructions:
-        'You must always use the MCP tools to answer questions. The mcp server knows which repo to investigate, so you do not need to ask the user about it.',
+        'You must always use the MCP tools to answer repository questions. Keep the final answer to one short sentence.',
       tools: [
         hostedMcpTool({
-          serverLabel: 'gitmcp',
-          serverUrl: 'https://gitmcp.io/openai/codex',
+          serverLabel: 'deepwiki',
+          serverUrl: 'https://mcp.deepwiki.com/mcp',
         }),
       ],
     });
 
     const input =
-      'Which language is the repo I pointed in the MCP tool settings written in?';
+      'For the repository openai/codex, tell me the primary programming language. Answer with only the language name.';
     if (stream) {
       const result = await run(agent, input, { stream: true });
       for await (const event of result) {

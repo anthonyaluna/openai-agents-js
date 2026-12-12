@@ -1,3 +1,4 @@
+import type OpenAI from 'openai';
 import { protocol, Usage } from '@openai/agents-core';
 import {
   RealtimeBaseItem,
@@ -25,6 +26,8 @@ export type TransportToolCallEvent = {
   callId: string;
   arguments: string;
   previousItemId?: string;
+  /** The response that produced this tool call. */
+  responseId: string;
 };
 
 /**
@@ -40,24 +43,26 @@ export type TransportLayerAudio = {
  * Event representing the completion of user audio transcription.
  * Contains the finalized transcript string and the ID of the associated item.
  */
-export type InputAudioTranscriptionCompletedEvent = {
-  type: 'conversation.item.input_audio_transcription.completed';
-  item_id: string;
-  transcript: string;
-  usage?: {
-    type: 'tokens';
-    total_tokens: number;
-    input_tokens: number;
-    input_token_details: {
-      text_tokens: number;
-      audio_tokens: number;
-    };
-    output_tokens: number;
-  };
-};
+export type InputAudioTranscriptionCompletedEvent = Pick<
+  OpenAI.Realtime.ConversationItemInputAudioTranscriptionCompletedEvent,
+  'type' | 'item_id' | 'transcript'
+> &
+  Partial<
+    Pick<
+      OpenAI.Realtime.ConversationItemInputAudioTranscriptionCompletedEvent,
+      'usage'
+    >
+  >;
 
 export type TransportLayerTranscriptDelta = {
   type: 'transcript_delta';
+  itemId: string;
+  delta: string;
+  responseId: string;
+};
+
+export type TransportLayerOutputTextDelta = {
+  type: 'output_text_delta';
   itemId: string;
   delta: string;
   responseId: string;
@@ -111,6 +116,11 @@ export type RealtimeTransportEventTypes = {
    * Triggered when there is a new text delta of the transcript available.
    */
   audio_transcript_delta: [deltaEvent: TransportLayerTranscriptDelta];
+
+  /**
+   * Triggered when there is a new text output delta available.
+   */
+  output_text_delta: [deltaEvent: TransportLayerOutputTextDelta];
 
   /**
    * Triggered when the audio generation is done.

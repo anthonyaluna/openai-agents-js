@@ -9,9 +9,9 @@ const agent = new Agent({
   name: 'Refund Expert',
   instructions:
     'You are a refund expert. You are given a request to process a refund and you need to determine if the request is valid.',
-  model: 'gpt-5.2',
+  model: 'gpt-6.2-sol',
   outputType: z.object({
-    reasong: z.string(),
+    reason: z.string(),
     refundApproved: z.boolean(),
   }),
 });

@@ -1,6 +1,11 @@
 import logger from '../logger';
-import { RunItemStreamEvent, RunItemStreamEventName } from '../events';
 import {
+  RunItemStreamEvent,
+  RunItemStreamEventName,
+  RunRawModelStreamEvent,
+} from '../events';
+import {
+  RunCompactionItem,
   RunHandoffCallItem,
   RunHandoffOutputItem,
   RunItem,
@@ -9,27 +14,31 @@ import {
   RunToolApprovalItem,
   RunToolCallItem,
   RunToolCallOutputItem,
+  RunToolSearchCallItem,
+  RunToolSearchOutputItem,
 } from '../items';
 import { StreamedRunResult } from '../result';
+import type { ResponseStreamEvent } from '../types';
 
-export const isAbortError = (error: unknown): boolean => {
-  if (!error) {
-    return false;
-  }
-  if (error instanceof Error && error.name === 'AbortError') {
-    return true;
-  }
-  const DomExceptionCtor =
-    typeof DOMException !== 'undefined' ? DOMException : undefined;
+export { isAbortError } from '../utils/abortSignals';
+
+export function streamRawModelEventToRunResult(
+  result: StreamedRunResult<any, any>,
+  event: ResponseStreamEvent,
+): void {
+  // A replay still has raw frames, but no new tool call for the UI to finalize.
   if (
-    DomExceptionCtor &&
-    error instanceof DomExceptionCtor &&
-    error.name === 'AbortError'
+    event.type === 'model' &&
+    event.toolInput &&
+    result.state._completedToolInvocations
+      .get(result.state._currentAgent)
+      ?.has(event.toolInput.callId)
   ) {
-    return true;
+    const { toolInput: _preview, ...rawEvent } = event;
+    event = rawEvent;
   }
-  return false;
-};
+  result._addItem(new RunRawModelStreamEvent(event));
+}
 
 function getRunItemStreamEventName(
   item: RunItem,
@@ -43,6 +52,14 @@ function getRunItemStreamEventName(
   if (item instanceof RunHandoffOutputItem) {
     return 'handoff_occurred';
   }
+  // tool_search uses dedicated run items because its payload shape and
+  // downstream UI correlation differ from generic tool call/output events.
+  if (item instanceof RunToolSearchCallItem) {
+    return 'tool_search_called';
+  }
+  if (item instanceof RunToolSearchOutputItem) {
+    return 'tool_search_output_created';
+  }
   if (item instanceof RunToolCallItem) {
     return 'tool_called';
   }
@@ -51,6 +68,9 @@ function getRunItemStreamEventName(
   }
   if (item instanceof RunReasoningItem) {
     return 'reasoning_item_created';
+  }
+  if (item instanceof RunCompactionItem) {
+    return 'compaction_item_created';
   }
   if (item instanceof RunToolApprovalItem) {
     return 'tool_approval_requested';
@@ -64,7 +84,11 @@ function enqueueRunItemStreamEvent(
 ): void {
   const itemName = getRunItemStreamEventName(item);
   if (!itemName) {
-    logger.warn('Unknown item type: ', item);
+    if (logger.dontLogModelData || logger.dontLogToolData) {
+      logger.warn('Unknown item type. Item data is redacted.');
+    } else {
+      logger.warn('Unknown item type: ', item);
+    }
     return;
   }
   result._addItem(new RunItemStreamEvent(itemName, item));

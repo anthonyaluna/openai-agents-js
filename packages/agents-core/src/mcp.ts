@@ -1,5 +1,13 @@
-import { FunctionTool, tool, Tool } from './tool';
+import {
+  FunctionTool,
+  tool,
+  Tool,
+  type FunctionToolCustomDataContext,
+  type ToolCallDetails,
+} from './tool';
 import { UserError } from './errors';
+import { bindMcpTool, getMcpToolBinding } from './toolIdentity';
+import { stableStringify } from './toolInvocation';
 import {
   MCPServerStdio as UnderlyingMCPServerStdio,
   MCPServerStreamableHttp as UnderlyingMCPServerStreamableHttp,
@@ -12,9 +20,11 @@ import {
   type MCPListToolsSpanData,
   type Span,
 } from './tracing';
-import { logger as globalLogger, getLogger, Logger } from './logger';
-import debug from 'debug';
-import { z } from 'zod';
+import {
+  logger as globalLogger,
+  logToolActionWarning,
+  type Logger,
+} from './logger';
 import {
   JsonObjectSchema,
   JsonObjectSchemaNonStrict,
@@ -22,27 +32,272 @@ import {
   UnknownContext,
 } from './types';
 import type {
+  MCPToolCustomDataContext,
+  MCPToolCustomDataExtractor,
   MCPToolFilterCallable,
   MCPToolFilterStatic,
   MCPToolMetaContext,
   MCPToolMetaResolver,
 } from './mcpUtil';
+import { getMcpServerExternalName } from './mcpLogging';
 import type { RunContext } from './runContext';
 import type { Agent } from './agent';
+import { maybeExtractToolOutputCustomData } from './utils/customData';
+import {
+  BaseMCPServerSSE,
+  BaseMCPServerStdio,
+  BaseMCPServerStreamableHttp,
+  MCPTool,
+} from './mcpShared';
+import {
+  APPROVAL_TOOL_DEFINITION,
+  type WithApprovalToolDefinition,
+  LISTED_TOOL_KEY,
+  FILTERED_TOOL_DEFINITION,
+  PREPARE_TOOLS_LIST,
+  snapshotMcpTools,
+  type PreparedToolsList,
+  type WithListedToolKey,
+  type WithFilteredToolDefinition,
+  beginServerToolsCacheListing,
+  localToolsCache,
+  inheritGeneratedName,
+  discoveryToolsCache,
+} from './mcpToolCache';
+import { getToolCallParentSpanFromDetails } from './agentToolRunConfig';
+import {
+  assertOpenAIStrictToolSchemaPreservesOpenObjects,
+  isJsonSchemaDepthError,
+} from './utils/strictToolSchema';
+import { toFunctionToolName } from './utils/tools';
+import type {
+  ToolInputGuardrailDefinition,
+  ToolOutputGuardrailDefinition,
+} from './toolGuardrail';
 
-export const DEFAULT_STDIO_MCP_CLIENT_LOGGER_NAME =
-  'openai-agents:stdio-mcp-client';
+export {
+  BaseMCPServerSSE,
+  BaseMCPServerStdio,
+  BaseMCPServerStreamableHttp,
+  DEFAULT_SSE_MCP_CLIENT_LOGGER_NAME,
+  DEFAULT_STDIO_MCP_CLIENT_LOGGER_NAME,
+  DEFAULT_STREAMABLE_HTTP_MCP_CLIENT_LOGGER_NAME,
+  MCPTool,
+  attachCallToolResultMetadata,
+} from './mcpShared';
+export { invalidateServerToolsCache } from './mcpToolCache';
 
-export const DEFAULT_STREAMABLE_HTTP_MCP_CLIENT_LOGGER_NAME =
-  'openai-agents:streamable-http-mcp-client';
-
-export const DEFAULT_SSE_MCP_CLIENT_LOGGER_NAME =
-  'openai-agents:sse-mcp-client';
-
-type MCPToolErrorFunction = (args: {
+export type MCPToolErrorFunction = (args: {
   context: RunContext;
   error: Error | unknown;
 }) => Promise<string> | string;
+
+/**
+ * Return true to ask for approval before this call. The callback receives
+ * the configured server, the original tool name and a copy of its annotations.
+ * Only use hints from a trusted server. Prefer an explicit list of allowed reads.
+ */
+export type MCPToolApprovalPolicy =
+  | boolean
+  | ((
+      runContext: RunContext,
+      tool: Pick<MCPTool, 'name' | 'annotations'> & { server: MCPServer },
+    ) => boolean | Promise<boolean>);
+
+/** @internal */
+export function getMcpToolApprovalPolicy(agent?: Agent<any, any>) {
+  const config = agent?.mcpConfig;
+  if (!config) return undefined;
+  // A setting on Object.prototype must not opt every run into the new checkpoint format.
+  // Class getters on the supplied config still count as an explicit policy.
+  let owner: object | null = config;
+  while (
+    owner &&
+    !Object.prototype.hasOwnProperty.call(owner, 'toolNeedsApproval')
+  ) {
+    owner = Object.getPrototypeOf(owner);
+  }
+  if (owner === Object.prototype) return undefined;
+  const policy = config.toolNeedsApproval;
+  if (
+    policy !== undefined &&
+    typeof policy !== 'boolean' &&
+    typeof policy !== 'function'
+  ) {
+    throw new UserError(
+      'The MCP approval policy (mcpConfig.toolNeedsApproval) must be a boolean or a function.',
+    );
+  }
+  return policy;
+}
+
+// Keep SDK provenance on the invocation function so namespace copies and
+// supported ESM/CJS composition retain the original server and definition.
+const MCP_TOOL_SOURCE = Symbol.for('openai.agents.core.mcpToolSource');
+type McpToolSource = {
+  server: MCPServer;
+  definition: MCPTool;
+  readonly binding: NonNullable<ReturnType<typeof getMcpToolBinding>>;
+};
+
+/** @internal Apply the consuming agent's policy without changing shared tools. */
+export async function applyMcpToolApprovalPolicy<TContext>(
+  candidate: FunctionTool<TContext, any, any>,
+  agent: Agent<any, any>,
+): Promise<FunctionTool<TContext, any, any>> {
+  const source = Object.getOwnPropertyDescriptor(
+    candidate.invoke,
+    MCP_TOOL_SOURCE,
+  )?.value as McpToolSource | undefined;
+  if (!source) return candidate;
+  const policy = getMcpToolApprovalPolicy(agent);
+  if (!policy) return candidate;
+  const binding = getMcpToolBinding(candidate) ?? source.binding;
+  const invoke: typeof candidate.invoke = (context, input, details = {}) => {
+    const approvalDescriptor = {
+      value: source.definition,
+      configurable: true,
+    };
+    // Keep runner details identity for prepared input. Direct callers may freeze
+    // their details; copy those descriptors, including hidden tracing symbols.
+    const invocationDetails = Object.isExtensible(details)
+      ? details
+      : Object.create(Object.getPrototypeOf(details), {
+          ...Object.getOwnPropertyDescriptors(details),
+          [APPROVAL_TOOL_DEFINITION]: approvalDescriptor,
+        });
+    if (invocationDetails === details) {
+      Object.defineProperty(
+        details,
+        APPROVAL_TOOL_DEFINITION,
+        approvalDescriptor,
+      );
+    }
+    return candidate.invoke(context, input, invocationDetails);
+  };
+  Object.defineProperty(invoke, MCP_TOOL_SOURCE, { value: source });
+  const needsApproval: typeof candidate.needsApproval = async (
+    context,
+    input,
+    callId,
+  ) => {
+    const decision =
+      typeof policy === 'function'
+        ? await policy(context, {
+            server: source.server,
+            name: source.definition.name,
+            annotations:
+              source.definition.annotations === undefined
+                ? undefined
+                : structuredClone(source.definition.annotations),
+          })
+        : policy;
+    if (typeof decision !== 'boolean') {
+      throw new UserError(
+        'The MCP tool approval policy must return a boolean.',
+      );
+    }
+    const originalDecision = await candidate.needsApproval(
+      context,
+      input,
+      callId,
+    );
+    return decision || originalDecision;
+  };
+  const descriptors = Object.getOwnPropertyDescriptors(candidate);
+  // Replace method values before defining frozen properties on the copy.
+  const converted = Object.create(Object.getPrototypeOf(candidate), {
+    ...descriptors,
+    invoke: { ...descriptors.invoke, value: invoke },
+    needsApproval: { ...descriptors.needsApproval, value: needsApproval },
+  }) as FunctionTool<TContext, any, any>;
+  return bindMcpTool(converted, {
+    ...binding,
+    approvalDefinitionHash:
+      binding.approvalDefinitionHash ??
+      (await hashMcpToolDefinition(source.definition)),
+  });
+}
+
+export interface MCPCallToolOptions {
+  signal?: AbortSignal;
+}
+
+const MCP_FUNCTION_TOOL_NAME_MAX_LENGTH = 64;
+const MCP_FUNCTION_TOOL_HASH_LENGTH = 8;
+// Discovery and the server can load separate CJS and ESM copies of core.
+const TOOLS_CACHE_SESSION_ID = Symbol.for(
+  'openai.agents.core.toolsCacheSessionId',
+);
+
+type PrefixedToolNameCandidate = {
+  batchKey: string;
+  baseName: string;
+  seed: string;
+  initialName: string;
+  serverIndex: number;
+  toolIndex: number;
+};
+
+class MCPToolsLifecycleGuard {
+  private generation = 0;
+  private activeOperations = 0;
+
+  private startLifecycleBranch(
+    operation: (() => Promise<void>) | undefined,
+  ): Promise<void> {
+    try {
+      return operation?.() ?? Promise.resolve();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  private beginLifecycleOperation(): void {
+    this.activeOperations += 1;
+    this.generation += 1;
+  }
+
+  private endLifecycleOperation(): void {
+    this.activeOperations -= 1;
+  }
+
+  async runLifecycleOperation(
+    invalidate: () => Promise<void>,
+    operation?: () => Promise<void>,
+  ): Promise<void> {
+    this.beginLifecycleOperation();
+    try {
+      const [invalidationResult, operationResult] = await Promise.allSettled([
+        this.startLifecycleBranch(invalidate),
+        this.startLifecycleBranch(operation),
+      ]);
+      if (invalidationResult.status === 'rejected') {
+        throw invalidationResult.reason;
+      }
+      if (operationResult.status === 'rejected') {
+        throw operationResult.reason;
+      }
+    } finally {
+      this.endLifecycleOperation();
+    }
+  }
+
+  beginListing(): number {
+    if (this.activeOperations > 0) {
+      throw new Error(
+        'Cannot list MCP tools while a server lifecycle operation is in progress.',
+      );
+    }
+    return this.generation;
+  }
+
+  assertListingIsCurrent(listingGeneration: number): void {
+    if (this.activeOperations > 0 || listingGeneration !== this.generation) {
+      throw new Error('MCP tool listing became stale before it completed.');
+    }
+  }
+}
 
 /**
  * Interface for MCP server implementations.
@@ -52,6 +307,16 @@ export interface MCPServer {
   cacheToolsList: boolean;
   toolFilter?: MCPToolFilterCallable | MCPToolFilterStatic;
   toolMetaResolver?: MCPToolMetaResolver;
+  customDataExtractor?: MCPToolCustomDataExtractor;
+  /** Guardrails applied before every tool on this server is invoked. */
+  toolInputGuardrails?: ToolInputGuardrailDefinition<any>[];
+  /** Guardrails applied after every tool on this server returns. */
+  toolOutputGuardrails?: ToolOutputGuardrailDefinition<any>[];
+  /**
+   * Whether to use MCP `structuredContent` as the model-visible tool output when available.
+   * Defaults to false to preserve the existing content-based output behavior.
+   */
+  useStructuredContent?: boolean;
   /**
    * Optional function to convert MCP tool failures into model-visible messages.
    * Set to null to rethrow errors instead of converting them.
@@ -65,260 +330,404 @@ export interface MCPServer {
     toolName: string,
     args: Record<string, unknown> | null,
     meta?: Record<string, unknown> | null,
+    options?: MCPCallToolOptions,
   ): Promise<CallToolResultContent>;
+  /**
+   * Invoke a tool and return the full serializable MCP result.
+   */
+  callToolResult?(
+    toolName: string,
+    args: Record<string, unknown> | null,
+    meta?: Record<string, unknown> | null,
+    options?: MCPCallToolOptions,
+  ): Promise<CallToolResult>;
   invalidateToolsCache(): Promise<void>;
 }
 
-export abstract class BaseMCPServerStdio implements MCPServer {
-  public cacheToolsList: boolean;
-  protected _cachedTools: any[] | undefined = undefined;
-  public toolFilter?: MCPToolFilterCallable | MCPToolFilterStatic;
-  public toolMetaResolver?: MCPToolMetaResolver;
-  public errorFunction?: MCPToolErrorFunction | null;
-
-  protected logger: Logger;
-  constructor(options: MCPServerStdioOptions) {
-    this.logger =
-      options.logger ?? getLogger(DEFAULT_STDIO_MCP_CLIENT_LOGGER_NAME);
-    this.cacheToolsList = options.cacheToolsList ?? false;
-    this.toolFilter = options.toolFilter;
-    this.toolMetaResolver = options.toolMetaResolver;
-    this.errorFunction = options.errorFunction;
-  }
-
-  abstract get name(): string;
-  abstract connect(): Promise<void>;
-  abstract close(): Promise<void>;
-  abstract listTools(): Promise<any[]>;
-  abstract callTool(
-    _toolName: string,
-    _args: Record<string, unknown> | null,
-    _meta?: Record<string, unknown> | null,
-  ): Promise<CallToolResultContent>;
-  abstract invalidateToolsCache(): Promise<void>;
-
-  /**
-   * Logs a debug message when debug logging is enabled.
-   * @param buildMessage A function that returns the message to log.
-   */
-  protected debugLog(buildMessage: () => string): void {
-    if (debug.enabled(this.logger.namespace)) {
-      // only when this is true, the function to build the string is called
-      this.logger.debug(buildMessage());
-    }
-  }
-}
-
-export abstract class BaseMCPServerStreamableHttp implements MCPServer {
-  public cacheToolsList: boolean;
-  protected _cachedTools: any[] | undefined = undefined;
-  public toolFilter?: MCPToolFilterCallable | MCPToolFilterStatic;
-  public toolMetaResolver?: MCPToolMetaResolver;
-  public errorFunction?: MCPToolErrorFunction | null;
-
-  protected logger: Logger;
-  constructor(options: MCPServerStreamableHttpOptions) {
-    this.logger =
-      options.logger ??
-      getLogger(DEFAULT_STREAMABLE_HTTP_MCP_CLIENT_LOGGER_NAME);
-    this.cacheToolsList = options.cacheToolsList ?? false;
-    this.toolFilter = options.toolFilter;
-    this.toolMetaResolver = options.toolMetaResolver;
-    this.errorFunction = options.errorFunction;
-  }
-
-  abstract get name(): string;
-  abstract connect(): Promise<void>;
-  abstract close(): Promise<void>;
-  abstract listTools(): Promise<any[]>;
-  abstract callTool(
-    _toolName: string,
-    _args: Record<string, unknown> | null,
-    _meta?: Record<string, unknown> | null,
-  ): Promise<CallToolResultContent>;
-  abstract invalidateToolsCache(): Promise<void>;
-
-  /**
-   * Logs a debug message when debug logging is enabled.
-   * @param buildMessage A function that returns the message to log.
-   */
-  protected debugLog(buildMessage: () => string): void {
-    if (debug.enabled(this.logger.namespace)) {
-      // only when this is true, the function to build the string is called
-      this.logger.debug(buildMessage());
-    }
-  }
-}
-
-export abstract class BaseMCPServerSSE implements MCPServer {
-  public cacheToolsList: boolean;
-  protected _cachedTools: any[] | undefined = undefined;
-  public toolFilter?: MCPToolFilterCallable | MCPToolFilterStatic;
-  public toolMetaResolver?: MCPToolMetaResolver;
-  public errorFunction?: MCPToolErrorFunction | null;
-
-  protected logger: Logger;
-  constructor(options: MCPServerSSEOptions) {
-    this.logger =
-      options.logger ?? getLogger(DEFAULT_SSE_MCP_CLIENT_LOGGER_NAME);
-    this.cacheToolsList = options.cacheToolsList ?? false;
-    this.toolFilter = options.toolFilter;
-    this.toolMetaResolver = options.toolMetaResolver;
-    this.errorFunction = options.errorFunction;
-  }
-
-  abstract get name(): string;
-  abstract connect(): Promise<void>;
-  abstract close(): Promise<void>;
-  abstract listTools(): Promise<any[]>;
-  abstract callTool(
-    _toolName: string,
-    _args: Record<string, unknown> | null,
-    _meta?: Record<string, unknown> | null,
-  ): Promise<CallToolResultContent>;
-  abstract invalidateToolsCache(): Promise<void>;
-
-  /**
-   * Logs a debug message when debug logging is enabled.
-   * @param buildMessage A function that returns the message to log.
-   */
-  protected debugLog(buildMessage: () => string): void {
-    if (debug.enabled(this.logger.namespace)) {
-      // only when this is true, the function to build the string is called
-      this.logger.debug(buildMessage());
-    }
-  }
+/**
+ * Minimal params accepted by MCP resource-listing methods.
+ */
+export interface MCPListResourcesParams {
+  cursor?: string;
+  [key: string]: unknown;
 }
 
 /**
- * Minimum MCP tool data definition.
- * This type definition does not intend to cover all possible properties.
- * It supports the properties that are used in this SDK.
+ * Minimal MCP resource definition used by this SDK.
  */
-export const MCPTool = z.object({
-  name: z.string(),
-  description: z.string().optional(),
-  inputSchema: z.object({
-    type: z.literal('object'),
-    properties: z.record(z.string(), z.any()),
-    required: z.array(z.string()),
-    additionalProperties: z.boolean(),
-  }),
-});
-export type MCPTool = z.infer<typeof MCPTool>;
+export interface MCPResource {
+  uri: string;
+  name?: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+  size?: number;
+  annotations?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+/**
+ * Minimal MCP resource template definition used by this SDK.
+ */
+export interface MCPResourceTemplate {
+  uriTemplate: string;
+  name?: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+  annotations?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+/**
+ * Text resource content returned by `readResource`.
+ */
+export interface MCPTextResourceContent {
+  uri: string;
+  mimeType?: string;
+  text: string;
+  [key: string]: unknown;
+}
+
+/**
+ * Binary resource content returned by `readResource`.
+ */
+export interface MCPBlobResourceContent {
+  uri: string;
+  mimeType?: string;
+  blob: string;
+  [key: string]: unknown;
+}
+
+export type MCPResourceContent =
+  MCPTextResourceContent | MCPBlobResourceContent;
+
+/**
+ * Result returned by `listResources`.
+ */
+export interface MCPListResourcesResult {
+  resources: MCPResource[];
+  nextCursor?: string;
+  [key: string]: unknown;
+}
+
+/**
+ * Result returned by `listResourceTemplates`.
+ */
+export interface MCPListResourceTemplatesResult {
+  resourceTemplates: MCPResourceTemplate[];
+  nextCursor?: string;
+  [key: string]: unknown;
+}
+
+/**
+ * Result returned by `readResource`.
+ */
+export interface MCPReadResourceResult {
+  contents: MCPResourceContent[];
+  [key: string]: unknown;
+}
+
+/**
+ * Extended MCP server surface for servers that expose resources.
+ */
+export interface MCPServerWithResources extends MCPServer {
+  listResources(
+    params?: MCPListResourcesParams,
+  ): Promise<MCPListResourcesResult>;
+  listResourceTemplates(
+    params?: MCPListResourcesParams,
+  ): Promise<MCPListResourceTemplatesResult>;
+  readResource(uri: string): Promise<MCPReadResourceResult>;
+}
 
 /**
  * Public interface of an MCP server that provides tools.
  * You can use this class to pass MCP server settings to your agent.
  */
-export class MCPServerStdio extends BaseMCPServerStdio {
+export class MCPServerStdio
+  extends BaseMCPServerStdio
+  implements MCPServerWithResources
+{
   private underlying: UnderlyingMCPServerStdio;
+  private readonly toolsLifecycle = new MCPToolsLifecycleGuard();
   constructor(options: MCPServerStdioOptions) {
     super(options);
     this.underlying = new UnderlyingMCPServerStdio(options);
+    inheritGeneratedName(this, MCPServerStdio.prototype, this.underlying);
   }
   get name(): string {
     return this.underlying.name;
   }
+  private async invalidateToolsCaches(): Promise<void> {
+    this._cachedTools = undefined;
+    await this.underlying.invalidateToolsCache();
+  }
   connect(): Promise<void> {
-    return this.underlying.connect();
+    return this.toolsLifecycle.runLifecycleOperation(
+      () => this.invalidateToolsCaches(),
+      () => this.underlying.connect(),
+    );
   }
   close(): Promise<void> {
-    return this.underlying.close();
+    return this.toolsLifecycle.runLifecycleOperation(
+      () => this.invalidateToolsCaches(),
+      () => this.underlying.close(),
+    );
   }
   async listTools(): Promise<MCPTool[]> {
-    if (this.cacheToolsList && this._cachedTools) {
-      return this._cachedTools;
+    const listingGeneration = this.toolsLifecycle.beginListing();
+    const cache = localToolsCache(this);
+    if (this._cachedTools && cache?.has(this._cachedTools)) {
+      return snapshotMcpTools(this._cachedTools);
     }
     const tools = await this.underlying.listTools();
-    if (this.cacheToolsList) {
-      this._cachedTools = tools;
+    this.toolsLifecycle.assertListingIsCurrent(listingGeneration);
+    if (cache) {
+      this._cachedTools = cache.store(snapshotMcpTools(tools));
+      return snapshotMcpTools(this._cachedTools);
     }
-    return tools;
+    return snapshotMcpTools(tools);
   }
-  callTool(
+  async callTool(
     toolName: string,
     args: Record<string, unknown> | null,
     meta?: Record<string, unknown> | null,
+    options?: MCPCallToolOptions,
   ): Promise<CallToolResultContent> {
-    return this.underlying.callTool(toolName, args, meta);
+    return (await this.callToolResult(toolName, args, meta, options)).content;
+  }
+  callToolResult(
+    toolName: string,
+    args: Record<string, unknown> | null,
+    meta?: Record<string, unknown> | null,
+    options?: MCPCallToolOptions,
+  ): Promise<CallToolResult> {
+    return this.underlying.callToolResult(toolName, args, meta, options);
+  }
+  listResources(
+    params?: MCPListResourcesParams,
+  ): Promise<MCPListResourcesResult> {
+    return this.underlying.listResources(params);
+  }
+  listResourceTemplates(
+    params?: MCPListResourcesParams,
+  ): Promise<MCPListResourceTemplatesResult> {
+    return this.underlying.listResourceTemplates(params);
+  }
+  readResource(uri: string): Promise<MCPReadResourceResult> {
+    return this.underlying.readResource(uri);
   }
   invalidateToolsCache(): Promise<void> {
-    return this.underlying.invalidateToolsCache();
+    return this.toolsLifecycle.runLifecycleOperation(() =>
+      this.invalidateToolsCaches(),
+    );
   }
 }
 
-export class MCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
+export class MCPServerStreamableHttp
+  extends BaseMCPServerStreamableHttp
+  implements MCPServerWithResources
+{
   private underlying: UnderlyingMCPServerStreamableHttp;
+  private _cachedToolsSessionId: string | undefined = undefined;
+  private readonly toolsLifecycle = new MCPToolsLifecycleGuard();
   constructor(options: MCPServerStreamableHttpOptions) {
     super(options);
     this.underlying = new UnderlyingMCPServerStreamableHttp(options);
+    inheritGeneratedName(
+      this,
+      MCPServerStreamableHttp.prototype,
+      this.underlying,
+    );
+  }
+  private get [TOOLS_CACHE_SESSION_ID](): string | undefined {
+    return this.sessionId;
+  }
+  private clearLocalToolsCache(): void {
+    this._cachedTools = undefined;
+    this._cachedToolsSessionId = undefined;
+  }
+  private async invalidateToolsCaches(): Promise<void> {
+    this.clearLocalToolsCache();
+    await this.underlying.invalidateToolsCache();
   }
   get name(): string {
     return this.underlying.name;
   }
+  get sessionId(): string | undefined {
+    return this.underlying.sessionId;
+  }
   connect(): Promise<void> {
-    return this.underlying.connect();
+    return this.toolsLifecycle.runLifecycleOperation(
+      () => this.invalidateToolsCaches(),
+      () => this.underlying.connect(),
+    );
   }
   close(): Promise<void> {
-    return this.underlying.close();
+    return this.toolsLifecycle.runLifecycleOperation(
+      () => this.invalidateToolsCaches(),
+      () => this.underlying.close(),
+    );
   }
   async listTools(): Promise<MCPTool[]> {
-    if (this.cacheToolsList && this._cachedTools) {
-      return this._cachedTools;
+    const listingGeneration = this.toolsLifecycle.beginListing();
+    const sessionId = this[TOOLS_CACHE_SESSION_ID];
+    const cache = localToolsCache(this);
+    if (
+      sessionId !== undefined &&
+      this._cachedTools &&
+      cache?.has(this._cachedTools) &&
+      this._cachedToolsSessionId === sessionId
+    ) {
+      return snapshotMcpTools(this._cachedTools);
     }
-    const tools = await this.underlying.listTools();
-    if (this.cacheToolsList) {
-      this._cachedTools = tools;
+    const transport: BaseMCPServerStreamableHttp & {
+      [PREPARE_TOOLS_LIST]?: (
+        allowCachedTools: boolean,
+      ) => Promise<PreparedToolsList>;
+    } = this.underlying as BaseMCPServerStreamableHttp;
+    const listing: PreparedToolsList = transport[PREPARE_TOOLS_LIST]
+      ? await transport[PREPARE_TOOLS_LIST](sessionId !== undefined)
+      : { tools: await transport.listTools() };
+    this.toolsLifecycle.assertListingIsCurrent(listingGeneration);
+    const snapshot = snapshotMcpTools(listing.tools);
+    cache?.store(snapshot);
+    listing.publish?.(snapshot, cache !== undefined);
+    if (cache && sessionId !== undefined) {
+      this._cachedTools = snapshot;
+      this._cachedToolsSessionId = sessionId;
+      return snapshotMcpTools(snapshot);
     }
-    return tools;
+    return snapshot;
   }
-  callTool(
+  async callTool(
     toolName: string,
     args: Record<string, unknown> | null,
     meta?: Record<string, unknown> | null,
+    options?: MCPCallToolOptions,
   ): Promise<CallToolResultContent> {
-    return this.underlying.callTool(toolName, args, meta);
+    return (await this.callToolResult(toolName, args, meta, options)).content;
+  }
+  async callToolResult(
+    toolName: string,
+    args: Record<string, unknown> | null,
+    meta?: Record<string, unknown> | null,
+    options?: MCPCallToolOptions,
+  ): Promise<CallToolResult> {
+    const previousSessionId = this.sessionId;
+    try {
+      return await this.underlying.callToolResult(
+        toolName,
+        args,
+        meta,
+        options,
+      );
+    } finally {
+      if (previousSessionId !== this.sessionId) {
+        // The transport invalidated old listings when it changed sessions.
+        // Invalidating again here would discard listings for the new session.
+        this.clearLocalToolsCache();
+      }
+    }
+  }
+  listResources(
+    params?: MCPListResourcesParams,
+  ): Promise<MCPListResourcesResult> {
+    return this.underlying.listResources(params);
+  }
+  listResourceTemplates(
+    params?: MCPListResourcesParams,
+  ): Promise<MCPListResourceTemplatesResult> {
+    return this.underlying.listResourceTemplates(params);
+  }
+  readResource(uri: string): Promise<MCPReadResourceResult> {
+    return this.underlying.readResource(uri);
   }
   invalidateToolsCache(): Promise<void> {
-    return this.underlying.invalidateToolsCache();
+    return this.toolsLifecycle.runLifecycleOperation(() =>
+      this.invalidateToolsCaches(),
+    );
   }
 }
 
-export class MCPServerSSE extends BaseMCPServerSSE {
+export class MCPServerSSE
+  extends BaseMCPServerSSE
+  implements MCPServerWithResources
+{
   private underlying: UnderlyingMCPServerSSE;
+  private readonly toolsLifecycle = new MCPToolsLifecycleGuard();
   constructor(options: MCPServerSSEOptions) {
     super(options);
     this.underlying = new UnderlyingMCPServerSSE(options);
+    inheritGeneratedName(this, MCPServerSSE.prototype, this.underlying);
   }
   get name(): string {
     return this.underlying.name;
   }
+  private async invalidateToolsCaches(): Promise<void> {
+    this._cachedTools = undefined;
+    await this.underlying.invalidateToolsCache();
+  }
   connect(): Promise<void> {
-    return this.underlying.connect();
+    return this.toolsLifecycle.runLifecycleOperation(
+      () => this.invalidateToolsCaches(),
+      () => this.underlying.connect(),
+    );
   }
   close(): Promise<void> {
-    return this.underlying.close();
+    return this.toolsLifecycle.runLifecycleOperation(
+      () => this.invalidateToolsCaches(),
+      () => this.underlying.close(),
+    );
   }
   async listTools(): Promise<MCPTool[]> {
-    if (this.cacheToolsList && this._cachedTools) {
-      return this._cachedTools;
+    const listingGeneration = this.toolsLifecycle.beginListing();
+    const cache = localToolsCache(this);
+    if (this._cachedTools && cache?.has(this._cachedTools)) {
+      return snapshotMcpTools(this._cachedTools);
     }
     const tools = await this.underlying.listTools();
-    if (this.cacheToolsList) {
-      this._cachedTools = tools;
+    this.toolsLifecycle.assertListingIsCurrent(listingGeneration);
+    if (cache) {
+      this._cachedTools = cache.store(snapshotMcpTools(tools));
+      return snapshotMcpTools(this._cachedTools);
     }
-    return tools;
+    return snapshotMcpTools(tools);
   }
-  callTool(
+  async callTool(
     toolName: string,
     args: Record<string, unknown> | null,
     meta?: Record<string, unknown> | null,
+    options?: MCPCallToolOptions,
   ): Promise<CallToolResultContent> {
-    return this.underlying.callTool(toolName, args, meta);
+    return (await this.callToolResult(toolName, args, meta, options)).content;
+  }
+  callToolResult(
+    toolName: string,
+    args: Record<string, unknown> | null,
+    meta?: Record<string, unknown> | null,
+    options?: MCPCallToolOptions,
+  ): Promise<CallToolResult> {
+    return this.underlying.callToolResult(toolName, args, meta, options);
+  }
+  listResources(
+    params?: MCPListResourcesParams,
+  ): Promise<MCPListResourcesResult> {
+    return this.underlying.listResources(params);
+  }
+  listResourceTemplates(
+    params?: MCPListResourcesParams,
+  ): Promise<MCPListResourceTemplatesResult> {
+    return this.underlying.listResourceTemplates(params);
+  }
+  readResource(uri: string): Promise<MCPReadResourceResult> {
+    return this.underlying.readResource(uri);
   }
   invalidateToolsCache(): Promise<void> {
-    return this.underlying.invalidateToolsCache();
+    return this.toolsLifecycle.runLifecycleOperation(() =>
+      this.invalidateToolsCaches(),
+    );
   }
 }
 
@@ -326,48 +735,6 @@ export class MCPServerSSE extends BaseMCPServerSSE {
  * Fetches and flattens all tools from multiple MCP servers.
  * Logs and skips any servers that fail to respond.
  */
-
-const _cachedTools: Record<
-  string,
-  { serverInstanceId: number; tools: MCPTool[] }
-> = {};
-const _cachedToolKeysByServer: Record<string, Set<string>> = {};
-const _mcpServerInstanceIds = new WeakMap<MCPServer, number>();
-let _nextMcpServerInstanceId = 0;
-
-function getMCPServerInstanceId(server: MCPServer): number {
-  const existingId = _mcpServerInstanceIds.get(server);
-  if (existingId !== undefined) {
-    return existingId;
-  }
-
-  const instanceId = ++_nextMcpServerInstanceId;
-  _mcpServerInstanceIds.set(server, instanceId);
-  return instanceId;
-}
-
-/**
- * Remove cached tools for the given server so the next lookup fetches fresh data.
- *
- * @param serverName - Name of the MCP server whose cache should be cleared.
- */
-export async function invalidateServerToolsCache(serverName: string) {
-  const cachedKeys = _cachedToolKeysByServer[serverName];
-  if (cachedKeys) {
-    for (const cacheKey of cachedKeys) {
-      delete _cachedTools[cacheKey];
-    }
-    delete _cachedToolKeysByServer[serverName];
-    return;
-  }
-
-  delete _cachedTools[serverName];
-  for (const cacheKey of Object.keys(_cachedTools)) {
-    if (cacheKey.startsWith(`${serverName}:`)) {
-      delete _cachedTools[cacheKey];
-    }
-  }
-}
 
 /**
  * Function signature for generating the MCP tool cache key.
@@ -395,63 +762,106 @@ export const defaultMCPToolCacheKey: MCPToolCacheKeyGenerator = ({
   return server.name;
 };
 
+const mcpServerInstanceIds = new WeakMap<MCPServer, number>();
+let nextMcpServerInstanceId = 0;
+const GENERATED_SERVER_NAME = Symbol.for(
+  'openai.agents.core.generatedServerName',
+);
+
+function getMcpServerInstanceId(server: MCPServer): number {
+  const existingId = mcpServerInstanceIds.get(server);
+  if (existingId !== undefined) return existingId;
+  const instanceId = ++nextMcpServerInstanceId;
+  mcpServerInstanceIds.set(server, instanceId);
+  return instanceId;
+}
+
+function logMcpToolFilterDebug(buildMessage: () => string): void {
+  if (!globalLogger.dontLogToolData) {
+    globalLogger.debug(buildMessage());
+  }
+}
+
 /**
- * Fetches all function tools from a single MCP server.
+ * Fetches and filters raw MCP tools from a single MCP server.
  */
-async function getFunctionToolsFromServer<TContext = UnknownContext>({
+async function getMcpToolsFromServer<TContext = UnknownContext>({
   server,
-  convertSchemasToStrict,
   runContext,
   agent,
   generateMCPToolCacheKey,
+  tracingParent,
 }: {
   server: MCPServer;
-  convertSchemasToStrict: boolean;
   runContext?: RunContext<TContext>;
   agent?: Agent<any, any>;
   generateMCPToolCacheKey?: MCPToolCacheKeyGenerator;
-}): Promise<FunctionTool<TContext, any, unknown>[]> {
+  tracingParent?: Span<any>;
+}) {
+  const policy = getMcpToolApprovalPolicy(agent);
   const cacheKey = (generateMCPToolCacheKey || defaultMCPToolCacheKey)({
     server,
     agent,
     runContext,
   });
-  const serverInstanceId = getMCPServerInstanceId(server);
-  const shouldCacheToolsList =
-    server.cacheToolsList &&
-    // Filtered and context-free discovery must never share a cache entry.
-    (!server.toolFilter || Boolean(runContext && agent)) &&
-    (typeof server.toolFilter !== 'function' ||
-      generateMCPToolCacheKey !== undefined);
-  // Use cache key generator injected from the outside, or the default if absent.
-  const cachedTools = _cachedTools[cacheKey];
-  if (
-    shouldCacheToolsList &&
-    cachedTools?.serverInstanceId === serverInstanceId
-  ) {
-    return cachedTools.tools.map((t) =>
-      mcpToFunctionTool(t, server, convertSchemasToStrict),
-    );
-  }
+  // Keep default-key caches isolated for explicitly named server instances. An
+  // explicit cache key or the SDK-generated server name opts into sharing.
+  const serverInstanceId = getMcpServerInstanceId(server);
+  const serverCacheKey =
+    generateMCPToolCacheKey || GENERATED_SERVER_NAME in server
+      ? cacheKey
+      : `${cacheKey}:server-${serverInstanceId}`;
+  const serverName = server.name;
+  // An approval policy must see this server's tools, even when names match.
+  // The built-in servers can still use their own local list caches.
+  const skipSharedCache =
+    !!policy ||
+    (TOOLS_CACHE_SESSION_ID in server &&
+      server[TOOLS_CACHE_SESSION_ID] === undefined);
+  const cache = skipSharedCache
+    ? undefined
+    : discoveryToolsCache(
+        server,
+        serverName,
+        serverCacheKey,
+        !!generateMCPToolCacheKey,
+      );
+  const cachedMcpTools = cache?.tools;
+  const cacheListing = beginServerToolsCacheListing(serverName);
 
-  const listToolsForServer = async (
-    span?: Span<MCPListToolsSpanData>,
-  ): Promise<FunctionTool<TContext, any, unknown>[]> => {
-    const fetchedMcpTools = await server.listTools();
+  const listToolsForServer = async (span?: Span<MCPListToolsSpanData>) => {
+    const fetchedMcpTools = snapshotMcpTools(
+      cachedMcpTools ?? (await server.listTools()),
+    );
     let mcpTools: MCPTool[] = fetchedMcpTools;
 
-    if (runContext && agent) {
-      const context = { runContext, agent, serverName: server.name };
+    if (server.toolFilter) {
       const filteredTools: MCPTool[] = [];
       for (const tool of fetchedMcpTools) {
         const filter = server.toolFilter;
         if (filter) {
           if (typeof filter === 'function') {
-            const filtered = await filter(context, tool);
+            if (!runContext || !agent) {
+              filteredTools.push(tool);
+              continue;
+            }
+            const context = { runContext, agent, serverName: server.name };
+            const [detachedTool] = snapshotMcpTools([tool]);
+            const filtered = await filter(context, detachedTool);
             if (!filtered) {
-              globalLogger.debug(
-                `MCP Tool (server: ${server.name}, tool: ${tool.name}) is blocked by the callable filter.`,
+              logMcpToolFilterDebug(
+                () =>
+                  `MCP Tool (server: ${getMcpServerExternalName(server.name)}, tool: ${tool.name}) is blocked by the callable filter.`,
               );
+              continue;
+            }
+            // Only Streamable HTTP renews sessions during a tool invocation.
+            if (TOOLS_CACHE_SESSION_ID in server) {
+              const [filteredTool] = snapshotMcpTools([tool]);
+              Object.defineProperty(filteredTool, FILTERED_TOOL_DEFINITION, {
+                value: structuredClone(tool),
+              });
+              filteredTools.push(filteredTool);
               continue;
             }
           } else {
@@ -468,12 +878,14 @@ async function getFunctionToolsFromServer<TContext = UnknownContext>({
                   : false;
               if (!allowed || blocked) {
                 if (blocked) {
-                  globalLogger.debug(
-                    `MCP Tool (server: ${server.name}, tool: ${tool.name}) is blocked by the static filter.`,
+                  logMcpToolFilterDebug(
+                    () =>
+                      `MCP Tool (server: ${getMcpServerExternalName(server.name)}, tool: ${tool.name}) is blocked by the static filter.`,
                   );
                 } else if (!allowed) {
-                  globalLogger.debug(
-                    `MCP Tool (server: ${server.name}, tool: ${tool.name}) is not allowed by the static filter.`,
+                  logMcpToolFilterDebug(
+                    () =>
+                      `MCP Tool (server: ${getMcpServerExternalName(server.name)}, tool: ${tool.name}) is not allowed by the static filter.`,
                   );
                 }
                 continue;
@@ -489,26 +901,140 @@ async function getFunctionToolsFromServer<TContext = UnknownContext>({
     if (span) {
       span.spanData.result = mcpTools.map((t) => t.name);
     }
-    const tools: FunctionTool<TContext, any, string>[] = mcpTools.map((t) =>
-      mcpToFunctionTool(t, server, convertSchemasToStrict),
-    );
-    // Cache store
-    if (shouldCacheToolsList) {
-      _cachedTools[cacheKey] = { serverInstanceId, tools: mcpTools };
-      if (!_cachedToolKeysByServer[server.name]) {
-        _cachedToolKeysByServer[server.name] = new Set();
-      }
-      _cachedToolKeysByServer[server.name].add(cacheKey);
+    // Cache discovery only; filter decisions belong to the current lookup.
+    if (server.cacheToolsList && cacheListing.isCurrent()) {
+      cache?.store?.(fetchedMcpTools);
     }
-    return tools;
+    const tools = snapshotMcpTools(mcpTools);
+    const approval = policy
+      ? { policy, hashes: await Promise.all(tools.map(hashMcpToolDefinition)) }
+      : undefined;
+    return { mcpTools: tools, approval };
   };
 
-  if (!getCurrentTrace()) {
-    return listToolsForServer();
-  }
+  try {
+    if (cachedMcpTools || (!tracingParent && !getCurrentTrace())) {
+      return await listToolsForServer();
+    }
 
-  return withMCPListToolsSpan(listToolsForServer, {
-    data: { server: server.name },
+    return await withMCPListToolsSpan(
+      listToolsForServer,
+      {
+        data: { server: getMcpServerExternalName(server.name) },
+      },
+      tracingParent,
+    );
+  } finally {
+    cacheListing.release();
+  }
+}
+
+// A nested run rebuilds its tools on resume. Keep an equality check in its
+// recipient binding without saving annotations or other server metadata.
+async function hashMcpToolDefinition(tool: MCPTool): Promise<string> {
+  if (!globalThis.crypto?.subtle) {
+    throw new UserError('Local MCP tool approvals require Web Crypto.');
+  }
+  const bytes = new TextEncoder().encode(stableStringify(tool));
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+}
+
+function convertMcpToolsToFunctionTools<TContext = UnknownContext>({
+  mcpTools,
+  server,
+  convertSchemasToStrict,
+  toolNameOverrides,
+  approval,
+  serverIndex = null,
+  errorFunction,
+}: {
+  mcpTools: MCPTool[];
+  server: MCPServer;
+  convertSchemasToStrict: boolean;
+  toolNameOverrides?: Array<string | undefined>;
+  approval?: { policy: MCPToolApprovalPolicy; hashes: string[] };
+  serverIndex?: number | null;
+  errorFunction?: MCPToolErrorFunction | null;
+}): FunctionTool<TContext, any, unknown>[] {
+  return mcpTools.map((mcpTool, index) => {
+    const converted = mcpToFunctionTool(
+      mcpTool,
+      server,
+      convertSchemasToStrict,
+      {
+        toolNameOverride: toolNameOverrides?.[index],
+        errorFunction,
+        ...(approval && {
+          [APPROVAL_TOOL_DEFINITION]: structuredClone(mcpTool),
+        }),
+      },
+    );
+    const binding = getMcpToolBinding(converted)!;
+    if (approval) {
+      const { policy } = approval;
+      converted.needsApproval = async (context) => {
+        const decision =
+          typeof policy === 'function'
+            ? await policy(context, {
+                server,
+                name: binding.toolName,
+                annotations: converted.mcpAnnotations,
+              })
+            : policy;
+        if (typeof decision !== 'boolean') {
+          throw new UserError(
+            'The MCP tool approval policy must return a boolean.',
+          );
+        }
+        return decision;
+      };
+    }
+    return bindMcpTool(converted, {
+      ...binding,
+      serverIndex,
+      ...(approval && { approvalDefinitionHash: approval.hashes[index] }),
+    });
+  });
+}
+
+/**
+ * Fetches all function tools from a single MCP server.
+ */
+async function getFunctionToolsFromServer<TContext = UnknownContext>({
+  server,
+  serverIndex,
+  convertSchemasToStrict,
+  runContext,
+  agent,
+  generateMCPToolCacheKey,
+  errorFunction,
+  tracingParent,
+}: {
+  server: MCPServer;
+  serverIndex?: number;
+  convertSchemasToStrict: boolean;
+  runContext?: RunContext<TContext>;
+  agent?: Agent<any, any>;
+  generateMCPToolCacheKey?: MCPToolCacheKeyGenerator;
+  errorFunction?: MCPToolErrorFunction | null;
+  tracingParent?: Span<any>;
+}): Promise<FunctionTool<TContext, any, unknown>[]> {
+  const discovery = await getMcpToolsFromServer({
+    server,
+    runContext,
+    agent,
+    generateMCPToolCacheKey,
+    tracingParent,
+  });
+  return convertMcpToolsToFunctionTools({
+    ...discovery,
+    serverIndex,
+    server,
+    convertSchemasToStrict,
+    errorFunction,
   });
 }
 
@@ -521,6 +1047,10 @@ export type GetAllMcpToolsOptions<TContext> = {
   runContext?: RunContext<TContext>;
   agent?: Agent<TContext, any>;
   generateMCPToolCacheKey?: MCPToolCacheKeyGenerator;
+  errorFunction?: MCPToolErrorFunction | null;
+  includeServerInToolNames?: boolean;
+  reservedToolNames?: Set<string>;
+  tracingParent?: Span<any>;
 };
 
 /**
@@ -548,23 +1078,85 @@ export async function getAllMcpTools<TContext = UnknownContext>(
     runContext: runContextFromOpts,
     agent: agentFromOpts,
     generateMCPToolCacheKey,
+    errorFunction,
+    includeServerInToolNames = false,
+    reservedToolNames,
+    tracingParent,
   } = opts;
   const allTools: Tool<TContext>[] = [];
   const toolNames = new Set<string>();
 
-  for (const server of mcpServers) {
+  if (includeServerInToolNames) {
+    const serverToolBatches = await Promise.all(
+      mcpServers.map(async (server, serverIndex) => ({
+        server,
+        serverIndex,
+        ...(await getMcpToolsFromServer({
+          server,
+          runContext: runContextFromOpts,
+          agent: agentFromOpts,
+          generateMCPToolCacheKey,
+          tracingParent,
+        })),
+      })),
+    );
+    const toolNameOverrides = buildPrefixedToolNameOverrides(
+      serverToolBatches,
+      new Set(reservedToolNames ?? []),
+    );
+
+    for (const {
+      server,
+      serverIndex,
+      mcpTools,
+      approval,
+    } of serverToolBatches) {
+      const serverTools = convertMcpToolsToFunctionTools<TContext>({
+        mcpTools,
+        approval,
+        server,
+        serverIndex,
+        convertSchemasToStrict: convertSchemasToStrictFromOpts,
+        errorFunction,
+        toolNameOverrides: mcpTools.map((_, toolIndex) =>
+          toolNameOverrides.get(getToolNameOverrideKey(serverIndex, toolIndex)),
+        ),
+      });
+      const duplicateToolNames = findDuplicateToolNames(
+        serverTools.map((t) => t.name),
+        toolNames,
+      );
+      if (duplicateToolNames.length > 0) {
+        throw new UserError(
+          `Duplicate tool names found across MCP servers: ${duplicateToolNames.join(', ')}`,
+        );
+      }
+      for (const t of serverTools) {
+        toolNames.add(t.name);
+        allTools.push(t);
+      }
+    }
+    return allTools;
+  }
+
+  for (const [serverIndex, server] of mcpServers.entries()) {
     const serverTools = await getFunctionToolsFromServer({
       server,
+      serverIndex,
       convertSchemasToStrict: convertSchemasToStrictFromOpts,
       runContext: runContextFromOpts,
       agent: agentFromOpts,
       generateMCPToolCacheKey,
+      errorFunction,
+      tracingParent,
     });
-    const serverToolNames = new Set(serverTools.map((t) => t.name));
-    const intersection = [...serverToolNames].filter((n) => toolNames.has(n));
-    if (intersection.length > 0) {
+    const duplicateToolNames = findDuplicateToolNames(
+      serverTools.map((t) => t.name),
+      toolNames,
+    );
+    if (duplicateToolNames.length > 0) {
       throw new UserError(
-        `Duplicate tool names found across MCP servers: ${intersection.join(', ')}`,
+        `Duplicate tool names found across MCP servers: ${duplicateToolNames.join(', ')}`,
       );
     }
     for (const t of serverTools) {
@@ -573,6 +1165,244 @@ export async function getAllMcpTools<TContext = UnknownContext>(
     }
   }
   return allTools;
+}
+
+/**
+ * Returns the names that repeat within `names` or were already seen in
+ * `previousNames`.
+ */
+function findDuplicateToolNames(
+  names: string[],
+  previousNames: Set<string>,
+): string[] {
+  const seen = new Set(previousNames);
+  const duplicates = new Set<string>();
+  for (const name of names) {
+    if (seen.has(name)) {
+      duplicates.add(name);
+    }
+    seen.add(name);
+  }
+  return [...duplicates].sort();
+}
+
+function getToolNameOverrideKey(
+  serverIndex: number,
+  toolIndex: number,
+): string {
+  return `${serverIndex}:${toolIndex}`;
+}
+
+function getSafeToolNamePart(value: string, fallback: string): string {
+  const safe = Array.from(value)
+    .map((char) => {
+      const code = char.charCodeAt(0);
+      return code <= 127 && /[A-Za-z0-9_-]/.test(char) ? char : '_';
+    })
+    .join('')
+    .replace(/^[_-]+|[_-]+$/g, '');
+  return safe || fallback;
+}
+
+function getUtf8Bytes(value: string): number[] {
+  const encoded = encodeURIComponent(value);
+  const bytes: number[] = [];
+  for (let index = 0; index < encoded.length; index += 1) {
+    if (encoded[index] === '%') {
+      bytes.push(Number.parseInt(encoded.slice(index + 1, index + 3), 16));
+      index += 2;
+    } else {
+      bytes.push(encoded.charCodeAt(index));
+    }
+  }
+  return bytes;
+}
+
+function rotateLeft(value: number, bits: number): number {
+  return ((value << bits) | (value >>> (32 - bits))) >>> 0;
+}
+
+function getSha1Hex(value: string): string {
+  const bytes = getUtf8Bytes(value);
+  const bitLength = bytes.length * 8;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) {
+    bytes.push(0);
+  }
+
+  for (let shift = 56; shift >= 0; shift -= 8) {
+    bytes.push(Math.floor(bitLength / 2 ** shift) & 0xff);
+  }
+
+  let h0 = 0x67452301;
+  let h1 = 0xefcdab89;
+  let h2 = 0x98badcfe;
+  let h3 = 0x10325476;
+  let h4 = 0xc3d2e1f0;
+
+  for (let offset = 0; offset < bytes.length; offset += 64) {
+    const words = new Array<number>(80).fill(0);
+    for (let index = 0; index < 16; index += 1) {
+      const byteOffset = offset + index * 4;
+      words[index] =
+        ((bytes[byteOffset] ?? 0) << 24) |
+        ((bytes[byteOffset + 1] ?? 0) << 16) |
+        ((bytes[byteOffset + 2] ?? 0) << 8) |
+        (bytes[byteOffset + 3] ?? 0);
+    }
+    for (let index = 16; index < 80; index += 1) {
+      words[index] = rotateLeft(
+        words[index - 3] ^
+          words[index - 8] ^
+          words[index - 14] ^
+          words[index - 16],
+        1,
+      );
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+
+    for (let index = 0; index < 80; index += 1) {
+      let f: number;
+      let k: number;
+      if (index < 20) {
+        f = (b & c) | (~b & d);
+        k = 0x5a827999;
+      } else if (index < 40) {
+        f = b ^ c ^ d;
+        k = 0x6ed9eba1;
+      } else if (index < 60) {
+        f = (b & c) | (b & d) | (c & d);
+        k = 0x8f1bbcdc;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xca62c1d6;
+      }
+      const temp = (rotateLeft(a, 5) + f + e + k + (words[index] ?? 0)) >>> 0;
+      e = d;
+      d = c;
+      c = rotateLeft(b, 30);
+      b = a;
+      a = temp;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4]
+    .map((word) => word.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+function shortenToolName(
+  baseName: string,
+  seed: string,
+  forceHash = false,
+): string {
+  if (!forceHash && baseName.length <= MCP_FUNCTION_TOOL_NAME_MAX_LENGTH) {
+    return baseName;
+  }
+
+  const hashSuffix = getSha1Hex(seed).slice(0, MCP_FUNCTION_TOOL_HASH_LENGTH);
+  const suffix = `_${hashSuffix}`;
+  const stemLength = MCP_FUNCTION_TOOL_NAME_MAX_LENGTH - suffix.length;
+  const stem = baseName.slice(0, stemLength).replace(/[_-]+$/g, '') || 'mcp';
+  return `${stem}${suffix}`;
+}
+
+function buildPrefixedToolBaseName(
+  serverName: string,
+  toolName: string,
+): string {
+  const serverPart = getSafeToolNamePart(serverName, 'server');
+  const toolPart = getSafeToolNamePart(toolName, 'tool');
+  return `mcp_${serverPart}__${toolPart}`;
+}
+
+function buildPrefixedToolNameOverrides(
+  serverToolBatches: Array<{
+    server: MCPServer;
+    serverIndex: number;
+    mcpTools: MCPTool[];
+  }>,
+  reservedNames: Set<string>,
+): Map<string, string> {
+  const baseNameCounts = new Map<string, number>();
+  for (const { server, mcpTools } of serverToolBatches) {
+    const serverName = getMcpServerExternalName(server.name);
+    for (const mcpTool of mcpTools) {
+      const baseName = buildPrefixedToolBaseName(serverName, mcpTool.name);
+      const publicName = toFunctionToolName(baseName);
+      baseNameCounts.set(publicName, (baseNameCounts.get(publicName) ?? 0) + 1);
+    }
+  }
+
+  const candidates: PrefixedToolNameCandidate[] = [];
+  const rawServerNamesBySeed = new Map<string, string>();
+  for (const { server, serverIndex, mcpTools } of serverToolBatches) {
+    const serverName = getMcpServerExternalName(server.name);
+    mcpTools.forEach((mcpTool, toolIndex) => {
+      const baseName = buildPrefixedToolBaseName(serverName, mcpTool.name);
+      const seed = `${serverName}\0${mcpTool.name}`;
+      const previousRawServerName = rawServerNamesBySeed.get(seed);
+      if (
+        previousRawServerName !== undefined &&
+        previousRawServerName !== server.name
+      ) {
+        throw new UserError(
+          `MCP server names are indistinguishable after URL redaction for tool '${mcpTool.name}': '${serverName}'. Configure unique safe server names when includeServerInToolNames is enabled.`,
+        );
+      }
+      rawServerNamesBySeed.set(seed, server.name);
+      const functionToolName = toFunctionToolName(baseName);
+      const forceHash =
+        (baseNameCounts.get(functionToolName) ?? 0) > 1 ||
+        reservedNames.has(functionToolName);
+      candidates.push({
+        batchKey: getToolNameOverrideKey(serverIndex, toolIndex),
+        baseName,
+        seed,
+        initialName: shortenToolName(baseName, seed, forceHash),
+        serverIndex,
+        toolIndex,
+      });
+    });
+  }
+
+  const usedNames = new Set(reservedNames);
+  const overrides = new Map<string, string>();
+  for (const candidate of candidates.sort((left, right) => {
+    return (
+      left.initialName.localeCompare(right.initialName) ||
+      left.seed.localeCompare(right.seed) ||
+      left.serverIndex - right.serverIndex ||
+      left.toolIndex - right.toolIndex
+    );
+  })) {
+    let publicName = candidate.initialName;
+    let collisionIndex = 1;
+    while (usedNames.has(toFunctionToolName(publicName))) {
+      publicName = shortenToolName(
+        candidate.baseName,
+        `${candidate.seed}\0${collisionIndex}`,
+        true,
+      );
+      collisionIndex += 1;
+    }
+
+    usedNames.add(toFunctionToolName(publicName));
+    overrides.set(candidate.batchKey, publicName);
+  }
+
+  return overrides;
 }
 
 async function resolveMcpToolMeta<TContext>(
@@ -608,88 +1438,270 @@ async function resolveMcpToolMeta<TContext>(
 /**
  * Converts an MCP tool definition to a function tool for the Agents SDK.
  */
+export type MCPFunctionToolConversionOptions = {
+  toolNameOverride?: string;
+  errorFunction?: MCPToolErrorFunction | null;
+};
+
 export function mcpToFunctionTool(
   mcpTool: MCPTool,
   server: MCPServer,
   convertSchemasToStrict: boolean,
+  options: MCPFunctionToolConversionOptions = {},
 ) {
+  const rawToolName = mcpTool.name;
+  const approvalDefinition = (options as WithApprovalToolDefinition)[
+    APPROVAL_TOOL_DEFINITION
+  ];
+  const listedToolKey = (mcpTool as WithListedToolKey)[LISTED_TOOL_KEY];
+  const filteredDefinition = (mcpTool as WithFilteredToolDefinition)[
+    FILTERED_TOOL_DEFINITION
+  ];
+  const toolName = options.toolNameOverride ?? rawToolName;
+  const binding = {
+    serverName: getMcpServerExternalName(server.name),
+    toolName: rawToolName,
+    serverIndex: null,
+  };
+  const annotations =
+    mcpTool.annotations === undefined
+      ? undefined
+      : structuredClone(mcpTool.annotations);
+  function finishConversion<T extends FunctionTool<any, any, any>>(
+    converted: T,
+  ): T {
+    if (annotations !== undefined) {
+      Object.defineProperty(converted, 'mcpAnnotations', {
+        get: () => structuredClone(annotations),
+      });
+    }
+    Object.defineProperty(converted.invoke, MCP_TOOL_SOURCE, {
+      value: {
+        server,
+        definition: structuredClone(mcpTool),
+        get binding() {
+          return getMcpToolBinding(converted)!;
+        },
+      } satisfies McpToolSource,
+    });
+    return bindMcpTool(converted, binding);
+  }
+  const inputGuardrails = server.toolInputGuardrails
+    ? [...server.toolInputGuardrails]
+    : undefined;
+  const outputGuardrails = server.toolOutputGuardrails
+    ? [...server.toolOutputGuardrails]
+    : undefined;
+  const customDataByCall = new WeakMap<
+    RunContext<any>,
+    Map<string, MCPToolCustomDataContext<any>>
+  >();
   const serverErrorFunction = server.errorFunction;
+  const mcpErrorFunction =
+    serverErrorFunction !== undefined
+      ? serverErrorFunction
+      : options.errorFunction;
   const errorFunction =
-    typeof serverErrorFunction === 'function'
+    typeof mcpErrorFunction === 'function'
       ? (context: RunContext, error: Error | unknown) =>
-          serverErrorFunction({ context, error })
-      : serverErrorFunction;
-  async function invoke(input: any, runContext?: RunContext<any>) {
+          mcpErrorFunction({ context, error })
+      : mcpErrorFunction;
+  async function invoke(
+    input: any,
+    runContext?: RunContext<any>,
+    details?: ToolCallDetails,
+  ) {
     let args = {};
     if (typeof input === 'string' && input) {
       args = JSON.parse(input);
     } else if (typeof input === 'object' && input != null) {
       args = input;
     }
-    const currentSpan = getCurrentSpan();
+    const currentSpan =
+      getToolCallParentSpanFromDetails(details) ?? getCurrentSpan();
     if (currentSpan) {
-      currentSpan.spanData['mcp_data'] = { server: server.name };
+      currentSpan.spanData['mcp_data'] = {
+        server: getMcpServerExternalName(server.name),
+      };
     }
     const meta = runContext
-      ? await resolveMcpToolMeta(server, runContext, mcpTool.name, args)
+      ? await resolveMcpToolMeta(server, runContext, rawToolName, args)
       : undefined;
-    const content =
-      meta === undefined
-        ? await server.callTool(mcpTool.name, args)
-        : await server.callTool(mcpTool.name, args, meta);
-    return content.length === 1 ? content[0] : content;
+    const expectedDefinition =
+      approvalDefinition ??
+      (details as WithApprovalToolDefinition | undefined)?.[
+        APPROVAL_TOOL_DEFINITION
+      ];
+    const callOptions =
+      expectedDefinition ||
+      listedToolKey ||
+      filteredDefinition ||
+      details?.signal
+        ? {
+            ...(details?.signal && { signal: details.signal }),
+            ...(expectedDefinition && {
+              [APPROVAL_TOOL_DEFINITION]: expectedDefinition,
+            }),
+            ...(listedToolKey && { [LISTED_TOOL_KEY]: listedToolKey }),
+            ...(filteredDefinition && {
+              [FILTERED_TOOL_DEFINITION]: filteredDefinition,
+            }),
+          }
+        : undefined;
+    const useFullResult =
+      (server.useStructuredContent === true ||
+        server.customDataExtractor !== undefined) &&
+      server.callToolResult !== undefined;
+    let result: CallToolResult;
+    if (useFullResult) {
+      result = callOptions
+        ? await server.callToolResult!(rawToolName, args, meta, callOptions)
+        : meta === undefined
+          ? await server.callToolResult!(rawToolName, args)
+          : await server.callToolResult!(rawToolName, args, meta);
+    } else {
+      result = {
+        content: callOptions
+          ? await server.callTool(rawToolName, args, meta, callOptions)
+          : meta === undefined
+            ? await server.callTool(rawToolName, args)
+            : await server.callTool(rawToolName, args, meta),
+      };
+    }
+    const content = result.content as CallToolResultContent;
+    const resultMeta = result._meta ?? content._meta;
+    const structuredContent =
+      result.structuredContent ?? content.structuredContent;
+    const isError = result.isError ?? content.isError;
+    const toolOutput =
+      server.useStructuredContent === true &&
+      isError !== true &&
+      structuredContent !== undefined
+        ? JSON.stringify(structuredContent)
+        : content.length === 1
+          ? content[0]
+          : content;
+    if (runContext && details?.toolCall?.callId && server.customDataExtractor) {
+      let byCall = customDataByCall.get(runContext);
+      if (!byCall) {
+        byCall = new Map();
+        customDataByCall.set(runContext, byCall);
+      }
+      byCall.set(details.toolCall.callId, {
+        runContext,
+        serverName: server.name,
+        toolName: rawToolName,
+        toolDisplayName: toolName,
+        arguments: cloneMcpCustomDataContextValue(args),
+        resultMeta: cloneMcpCustomDataContextValue(resultMeta),
+        structuredContent: cloneMcpCustomDataContextValue(structuredContent),
+        isError,
+        toolOutput: cloneMcpCustomDataContextValue(toolOutput),
+      });
+    }
+    return toolOutput;
   }
 
-  const schema: JsonObjectSchema<any> = {
-    ...mcpTool.inputSchema,
-    type: mcpTool.inputSchema?.type ?? 'object',
-    properties: mcpTool.inputSchema?.properties ?? {},
-    required: mcpTool.inputSchema?.required ?? [],
-    additionalProperties: mcpTool.inputSchema?.additionalProperties ?? false,
-  };
+  async function extractCustomData(
+    context: FunctionToolCustomDataContext<any>,
+  ) {
+    const mcpContext = getMcpCustomDataContext(
+      customDataByCall,
+      context.runContext,
+      context.toolCall.callId,
+    );
+    return mcpContext
+      ? maybeExtractToolOutputCustomData(server.customDataExtractor, {
+          ...mcpContext,
+          toolOutput: context.output,
+        })
+      : undefined;
+  }
+
+  const inputSchema = mcpTool.inputSchema ?? {};
+  const inputSchemaIsEmpty = Object.keys(inputSchema).length === 0;
+  const schema = {
+    ...inputSchema,
+    type: inputSchema.type ?? 'object',
+    properties: inputSchema.properties ?? {},
+    required: inputSchema.required ?? [],
+  } as JsonObjectSchema<any>;
+  const strictSchema = (
+    inputSchemaIsEmpty ? { ...schema, additionalProperties: false } : schema
+  ) as JsonObjectSchemaStrict<any>;
+  let preserveSchemaOnFallback = false;
 
   if (convertSchemasToStrict || schema.additionalProperties === true) {
     try {
-      const strictSchema = ensureStrictJsonSchema(schema);
-      return tool({
-        name: mcpTool.name,
-        description: mcpTool.description || '',
-        parameters: strictSchema,
-        strict: true,
-        execute: invoke,
-        errorFunction,
-      });
+      assertOpenAIStrictToolSchemaPreservesOpenObjects(strictSchema);
+      return finishConversion(
+        tool({
+          name: toolName,
+          description: mcpTool.description || '',
+          parameters: strictSchema,
+          strict: true,
+          execute: invoke,
+          errorFunction,
+          inputGuardrails,
+          outputGuardrails,
+          customDataExtractor: extractCustomData,
+        }),
+      );
     } catch (e) {
-      globalLogger.warn(`Error converting MCP schema to strict mode: ${e}`);
+      if (convertSchemasToStrict && isJsonSchemaDepthError(e)) {
+        throw e;
+      }
+      preserveSchemaOnFallback = true;
+      logToolActionWarning(
+        globalLogger,
+        'Error converting MCP schema to strict mode:',
+        e,
+      );
     }
   }
 
   const nonStrictSchema: JsonObjectSchemaNonStrict<any> = {
     ...schema,
-    additionalProperties: true,
-  };
-  return tool({
-    name: mcpTool.name,
-    description: mcpTool.description || '',
-    parameters: nonStrictSchema,
-    strict: false,
-    execute: invoke,
-    errorFunction,
-  });
+    additionalProperties:
+      preserveSchemaOnFallback && 'additionalProperties' in schema
+        ? schema.additionalProperties
+        : true,
+  } as JsonObjectSchemaNonStrict<any>;
+  return finishConversion(
+    tool({
+      name: toolName,
+      description: mcpTool.description || '',
+      parameters: nonStrictSchema,
+      strict: false,
+      execute: invoke,
+      errorFunction,
+      inputGuardrails,
+      outputGuardrails,
+      customDataExtractor: extractCustomData,
+    }),
+  );
 }
 
-/**
- * Ensures the given JSON schema is strict (no additional properties, required fields set).
- */
-function ensureStrictJsonSchema(
-  schema: JsonObjectSchemaNonStrict<any> | JsonObjectSchemaStrict<any>,
-): JsonObjectSchemaStrict<any> {
-  const out: JsonObjectSchemaStrict<any> = {
-    ...schema,
-    additionalProperties: false,
-  };
-  if (!out.required) out.required = [];
-  return out;
+function getMcpCustomDataContext(
+  contexts: WeakMap<
+    RunContext<any>,
+    Map<string, MCPToolCustomDataContext<any>>
+  >,
+  runContext: RunContext<any>,
+  callId: string,
+): MCPToolCustomDataContext<any> | undefined {
+  const byCall = contexts.get(runContext);
+  const context = byCall?.get(callId);
+  byCall?.delete(callId);
+  return context;
+}
+
+function cloneMcpCustomDataContextValue<T>(value: T): T {
+  try {
+    return structuredClone(value);
+  } catch {
+    return value;
+  }
 }
 
 /**
@@ -702,6 +1714,17 @@ export interface BaseMCPServerStdioOptions {
   env?: Record<string, string>;
   cwd?: string;
   cacheToolsList?: boolean;
+  /**
+   * Maximum successful pages per automatic `listTools()` call. Must be a positive
+   * integer; defaults to 64. Set a higher limit for larger listings.
+   * A terminal page at the limit succeeds. If another page is needed at the
+   * limit, listing fails without returning or caching partial tools. Modern
+   * clients stop when consecutive pages have the same tools and next cursor.
+   * They continue if the tools change. Legacy clients reject repeated cursors.
+   * Request retries do not reset this budget. Does not limit page size or explicit
+   * resource pagination. Configure this option when constructing the server.
+   */
+  maxListPages?: number;
   clientSessionTimeoutSeconds?: number;
   name?: string;
   encoding?: string;
@@ -713,6 +1736,18 @@ export interface BaseMCPServerStdioOptions {
    * Invoked before calling `callTool`.
    */
   toolMetaResolver?: MCPToolMetaResolver;
+  /**
+   * Whether to use MCP `structuredContent` as model-visible output when available.
+   */
+  useStructuredContent?: boolean;
+  /**
+   * Optional callback that attaches SDK-only custom data to local MCP tool output items.
+   */
+  customDataExtractor?: MCPToolCustomDataExtractor;
+  /** Guardrails applied before every tool on this server is invoked. */
+  toolInputGuardrails?: ToolInputGuardrailDefinition<any>[];
+  /** Guardrails applied after every tool on this server returns. */
+  toolOutputGuardrails?: ToolOutputGuardrailDefinition<any>[];
   /**
    * Optional function to convert MCP tool failures into model-visible messages.
    * Set to null to rethrow errors instead of converting them.
@@ -728,12 +1763,22 @@ export interface FullCommandMCPServerStdioOptions extends BaseMCPServerStdioOpti
   fullCommand: string;
 }
 export type MCPServerStdioOptions =
-  | DefaultMCPServerStdioOptions
-  | FullCommandMCPServerStdioOptions;
+  DefaultMCPServerStdioOptions | FullCommandMCPServerStdioOptions;
 
 export interface MCPServerStreamableHttpOptions {
   url: string;
   cacheToolsList?: boolean;
+  /**
+   * Maximum successful pages per automatic `listTools()` call. Must be a positive
+   * integer; defaults to 64. Set a higher limit for larger listings.
+   * A terminal page at the limit succeeds. If another page is needed at the
+   * limit, listing fails without returning or caching partial tools. Modern
+   * clients stop when consecutive pages have the same tools and next cursor.
+   * They continue if the tools change. Legacy clients reject repeated cursors.
+   * Request retries do not reset this budget. Does not limit page size or explicit
+   * resource pagination. Configure this option when constructing the server.
+   */
+  maxListPages?: number;
   clientSessionTimeoutSeconds?: number;
   name?: string;
   logger?: Logger;
@@ -744,6 +1789,18 @@ export interface MCPServerStreamableHttpOptions {
    */
   toolMetaResolver?: MCPToolMetaResolver;
   /**
+   * Whether to use MCP `structuredContent` as model-visible output when available.
+   */
+  useStructuredContent?: boolean;
+  /**
+   * Optional callback that attaches SDK-only custom data to local MCP tool output items.
+   */
+  customDataExtractor?: MCPToolCustomDataExtractor;
+  /** Guardrails applied before every tool on this server is invoked. */
+  toolInputGuardrails?: ToolInputGuardrailDefinition<any>[];
+  /** Guardrails applied after every tool on this server returns. */
+  toolOutputGuardrails?: ToolOutputGuardrailDefinition<any>[];
+  /**
    * Optional function to convert MCP tool failures into model-visible messages.
    * Set to null to rethrow errors instead of converting them.
    */
@@ -752,14 +1809,14 @@ export interface MCPServerStreamableHttpOptions {
 
   // ----------------------------------------------------
   // OAuth
-  // import { OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
+  // import { OAuthClientProvider } from '@modelcontextprotocol/client';
   authProvider?: any;
   // RequestInit
   requestInit?: any;
   // Custom fetch implementation used for all network requests.
-  // import { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
+  // import { FetchLike } from '@modelcontextprotocol/client';
   fetch?: any;
-  // import { StreamableHTTPReconnectionOptions } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+  // import { StreamableHTTPReconnectionOptions } from '@modelcontextprotocol/client';
   reconnectionOptions?: any;
   sessionId?: string;
   // ----------------------------------------------------
@@ -768,6 +1825,17 @@ export interface MCPServerStreamableHttpOptions {
 export interface MCPServerSSEOptions {
   url: string;
   cacheToolsList?: boolean;
+  /**
+   * Maximum successful pages per automatic `listTools()` call. Must be a positive
+   * integer; defaults to 64. Set a higher limit for larger listings.
+   * A terminal page at the limit succeeds. If another page is needed at the
+   * limit, listing fails without returning or caching partial tools. Modern
+   * clients stop when consecutive pages have the same tools and next cursor.
+   * They continue if the tools change. Legacy clients reject repeated cursors.
+   * Request retries do not reset this budget. Does not limit page size or explicit
+   * resource pagination. Configure this option when constructing the server.
+   */
+  maxListPages?: number;
   clientSessionTimeoutSeconds?: number;
   name?: string;
   logger?: Logger;
@@ -778,6 +1846,18 @@ export interface MCPServerSSEOptions {
    */
   toolMetaResolver?: MCPToolMetaResolver;
   /**
+   * Whether to use MCP `structuredContent` as model-visible output when available.
+   */
+  useStructuredContent?: boolean;
+  /**
+   * Optional callback that attaches SDK-only custom data to local MCP tool output items.
+   */
+  customDataExtractor?: MCPToolCustomDataExtractor;
+  /** Guardrails applied before every tool on this server is invoked. */
+  toolInputGuardrails?: ToolInputGuardrailDefinition<any>[];
+  /** Guardrails applied after every tool on this server returns. */
+  toolOutputGuardrails?: ToolOutputGuardrailDefinition<any>[];
+  /**
    * Optional function to convert MCP tool failures into model-visible messages.
    * Set to null to rethrow errors instead of converting them.
    */
@@ -786,14 +1866,14 @@ export interface MCPServerSSEOptions {
 
   // ----------------------------------------------------
   // OAuth
-  // import { OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
+  // import { OAuthClientProvider } from '@modelcontextprotocol/client';
   authProvider?: any;
   // RequestInit
   requestInit?: any;
   // Custom fetch implementation used for all network requests.
-  // import { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
+  // import { FetchLike } from '@modelcontextprotocol/client';
   fetch?: any;
-  // import { SSEReconnectionOptions } from '@modelcontextprotocol/sdk/client/sse.js';
+  // import { SSEClientTransportOptions } from '@modelcontextprotocol/client';
   eventSourceInit?: any;
   // ----------------------------------------------------
 }
@@ -829,11 +1909,19 @@ export interface JsonRpcResponse {
 
 export interface CallToolResponse extends JsonRpcResponse {
   result: {
-    content: { type: string; text: string }[];
+    content: Array<{ type: string; [key: string]: unknown }>;
+    _meta?: Record<string, unknown>;
+    structuredContent?: Record<string, unknown>;
+    isError?: boolean;
   };
 }
 export type CallToolResult = CallToolResponse['result'];
-export type CallToolResultContent = CallToolResult['content'];
+export type CallToolResultMetadata = Pick<
+  CallToolResult,
+  '_meta' | 'structuredContent' | 'isError'
+>;
+export type CallToolResultContent = CallToolResult['content'] &
+  CallToolResultMetadata;
 
 export interface InitializeResponse extends JsonRpcResponse {
   result: {

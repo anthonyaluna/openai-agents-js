@@ -4,6 +4,8 @@ import {
   SystemMessageItem,
   HostedToolCallItem,
   FunctionCallItem,
+  ToolSearchCallItem,
+  ToolSearchOutputItem,
   ComputerUseCallItem,
   ShellCallItem,
   FunctionCallResultItem,
@@ -14,6 +16,8 @@ import {
   ReasoningItem,
   CompactionItem,
   UnknownItem,
+  ProgramCallItem,
+  ProgramCallResultItem,
 } from './protocol';
 
 /**
@@ -33,7 +37,11 @@ export type AgentOutputItem =
   | UserMessageItem
   | AssistantMessageItem
   | SystemMessageItem
+  | ToolSearchCallItem
+  | ToolSearchOutputItem
   | HostedToolCallItem
+  | ProgramCallItem
+  | ProgramCallResultItem
   | FunctionCallItem
   | ComputerUseCallItem
   | ShellCallItem
@@ -53,7 +61,11 @@ export type AgentInputItem =
   | UserMessageItem
   | AssistantMessageItem
   | SystemMessageItem
+  | ToolSearchCallItem
+  | ToolSearchOutputItem
   | HostedToolCallItem
+  | ProgramCallItem
+  | ProgramCallResultItem
   | FunctionCallItem
   | ComputerUseCallItem
   | ShellCallItem

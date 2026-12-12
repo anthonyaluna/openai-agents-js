@@ -5,13 +5,32 @@ import {
   createMCPToolStaticFilter,
   withTrace,
 } from '@openai/agents';
+import { createRequire } from 'node:module';
 import * as path from 'node:path';
 
+const autoMode = process.env.EXAMPLES_INTERACTIVE_MODE === 'auto';
+
+async function runWithOptionalTrace(
+  name: string,
+  fn: () => Promise<void>,
+): Promise<void> {
+  if (autoMode) {
+    await fn();
+    return;
+  }
+  await withTrace(name, fn);
+}
+
 async function main() {
-  const samplesDir = path.join(__dirname, 'sample_files');
+  const require = createRequire(import.meta.url);
+  const samplesDir = path.join(import.meta.dirname, 'sample_files');
   const mcpServer = new MCPServerStdio({
     name: 'Filesystem Server with filter',
-    fullCommand: `npx -y @modelcontextprotocol/server-filesystem ${samplesDir}`,
+    command: process.execPath,
+    args: [
+      require.resolve('@modelcontextprotocol/server-filesystem/dist/index.js'),
+      samplesDir,
+    ],
     toolFilter: createMCPToolStaticFilter({
       allowed: ['read_file', 'list_directory'],
       blocked: ['write_file'],
@@ -21,7 +40,7 @@ async function main() {
   await mcpServer.connect();
 
   try {
-    await withTrace('MCP Tool Filter Example', async () => {
+    await runWithOptionalTrace('MCP Tool Filter Example', async () => {
       const agent = new Agent({
         name: 'MCP Assistant',
         instructions: 'Use the filesystem tools to answer questions.',

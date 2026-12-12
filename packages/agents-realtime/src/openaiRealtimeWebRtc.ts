@@ -14,7 +14,10 @@ import {
   OpenAIRealtimeBaseOptions,
 } from './openaiRealtimeBase';
 import { parseRealtimeEvent } from './openaiRealtimeEvents';
+import { ResponseCreateSequencer } from './responseCreateSequencer';
 import { HEADERS } from './utils';
+
+const PEER_CONNECTION_DISCONNECTED_GRACE_MS = 5000;
 
 /**
  * The connection state of the WebRTC connection.
@@ -54,6 +57,12 @@ export type OpenAIRealtimeWebRTCOptions = {
   audioElement?: HTMLAudioElement;
   /**
    * The media stream to use for audio input. If not provided, the default microphone will be used.
+   *
+   * A stream you pass here stays owned by your application. `close()` will not stop its tracks,
+   * so the stream remains usable for a level meter, a recorder, or a later reconnect. Keep a
+   * reference to it and call `stop()` on its tracks once you are actually done with it, otherwise
+   * the microphone stays open after the session ends. A microphone the transport opens for you
+   * because this option is omitted is still stopped by `close()`.
    */
   mediaStream?: MediaStream;
   /**
@@ -94,10 +103,45 @@ export class OpenAIRealtimeWebRTC
     callId: undefined,
   };
   #useInsecureApiKey: boolean;
-  #ongoingResponse: boolean = false;
+  #cancelOngoingResponse = false;
   #muted = false;
+  #ownedAudioTracks: MediaStreamTrack[] = [];
+  #audioPlaybackHandler: ((event: RTCTrackEvent) => void) | undefined;
+  #detachDataChannelHandlers: (() => void) | undefined;
   #connectPromise: Promise<void> | undefined;
+  #cancelConnectionAttempt: (() => void) | undefined;
   #connectAttemptId = 0;
+  #peerConnectionDisconnectedTimeout: ReturnType<typeof setTimeout> | undefined;
+  #responseCreateSequencer = new ResponseCreateSequencer(
+    (event) => this.#sendEventNow(event),
+    (error) => this._onError(error),
+  );
+
+  #reportError(error: unknown) {
+    try {
+      this._onError(error);
+    } catch {
+      // Error observers must not interrupt connection state cleanup.
+    }
+  }
+
+  #cleanupFailedConnection(error: unknown, reportError = true) {
+    let cleanupFailed = false;
+    let cleanupError: unknown;
+    try {
+      this.close();
+    } catch (caughtError) {
+      cleanupFailed = true;
+      cleanupError = caughtError;
+    }
+
+    if (reportError) {
+      this.#reportError(error);
+    }
+    if (cleanupFailed) {
+      this.#reportError(cleanupError);
+    }
+  }
 
   constructor(private readonly options: OpenAIRealtimeWebRTCOptions = {}) {
     if (typeof RTCPeerConnection === 'undefined') {
@@ -151,31 +195,69 @@ export class OpenAIRealtimeWebRTC
       return;
     }
 
+    if (this.#connectPromise) {
+      return this.#connectPromise;
+    }
+
     if (this.#state.status === 'connecting') {
-      if (this.#connectPromise) {
-        return this.#connectPromise;
-      }
       logger.warn(
         'Realtime connection already in progress but no promise found',
       );
       return;
     }
 
-    const model = options.model ?? this.currentModel;
+    const previousModel = this.currentModel;
+    const model = options.model ?? previousModel;
     this.currentModel = model;
     const baseUrl = options.url ?? this.#url;
-    const apiKey = await this._getApiKey(options);
-
-    const isClientKey = typeof apiKey === 'string' && apiKey.startsWith('ek_');
-    if (isBrowserEnvironment() && !this.#useInsecureApiKey && !isClientKey) {
-      throw new UserError(
-        'Using the WebRTC connection in a browser environment requires an ephemeral client key. If you need to use a regular API key, use the WebSocket transport or set the `useInsecureApiKey` option to true.',
-      );
-    }
-
     const attemptId = ++this.#connectAttemptId;
-    // eslint-disable-next-line no-async-promise-executor
-    this.#connectPromise = new Promise<void>(async (resolve, reject) => {
+    let resolveConnection: () => void;
+    let rejectConnection: (reason?: unknown) => void;
+    const connectionReady = new Promise<void>((resolve, reject) => {
+      resolveConnection = resolve;
+      rejectConnection = reject;
+    });
+    let shouldRestoreModel = true;
+    const isActiveAttempt = () => this.#connectAttemptId === attemptId;
+    const releaseConnectionAttempt = () => {
+      if (!isActiveAttempt()) {
+        return false;
+      }
+
+      if (shouldRestoreModel) {
+        this.currentModel = previousModel;
+      }
+      this.#connectPromise = undefined;
+      this.#cancelConnectionAttempt = undefined;
+      this.#connectAttemptId += 1;
+      return true;
+    };
+
+    const prepareConnection = async () => {
+      let apiKey: string | undefined;
+      try {
+        apiKey = await this._getApiKey(options);
+      } catch (error) {
+        releaseConnectionAttempt();
+        rejectConnection(error);
+        return;
+      }
+      if (!isActiveAttempt()) {
+        return;
+      }
+
+      const isClientKey =
+        typeof apiKey === 'string' && apiKey.startsWith('ek_');
+      if (isBrowserEnvironment() && !this.#useInsecureApiKey && !isClientKey) {
+        releaseConnectionAttempt();
+        rejectConnection(
+          new UserError(
+            'Using the WebRTC connection in a browser environment requires an ephemeral client key. If you need to use a regular API key, use the WebSocket transport or set the `useInsecureApiKey` option to true.',
+          ),
+        );
+        return;
+      }
+
       try {
         const userSessionConfig: Partial<RealtimeSessionConfig> = {
           ...(options.initialSessionConfig || {}),
@@ -192,15 +274,7 @@ export class OpenAIRealtimeWebRTC
           connection: RTCPeerConnection,
         ) => {
           connection.onconnectionstatechange = () => {
-            switch (connection.connectionState) {
-              case 'disconnected':
-              case 'failed':
-              case 'closed':
-                this.close();
-                break;
-              // 'connected' state is handled by dataChannel.onopen. So we don't need to handle it here.
-              // 'new' and 'connecting' are intermediate states and do not require action here.
-            }
+            this.#handlePeerConnectionStateChange(connection);
           };
         };
         attachConnectionStateHandler(peerConnection);
@@ -212,121 +286,247 @@ export class OpenAIRealtimeWebRTC
           callId,
         };
         this.emit('connection_change', this.#state.status);
+        if (
+          this.#connectAttemptId !== attemptId ||
+          this.#state.dataChannel !== dataChannel
+        ) {
+          throw new Error('Connection closed before setup completed');
+        }
 
-        dataChannel.addEventListener('open', () => {
-          this.#state = {
-            status: 'connecting',
-            peerConnection,
-            dataChannel,
-            callId,
-          };
-
-          // Wait for session.updated acknowledgement before resolving connect().
-          // Without this, audio can flow to the server before config (instructions,
-          // tools, modalities) is applied, causing the server to use defaults.
-          let resolved = false;
-          // eslint-disable-next-line prefer-const -- declared before finish() to avoid TDZ if a callback fires synchronously
-          let timeoutId: ReturnType<typeof setTimeout> | undefined;
-          const finish = () => {
-            if (resolved) return;
-            resolved = true;
-            if (timeoutId !== undefined) clearTimeout(timeoutId);
-            dataChannel.removeEventListener('message', onConfigAck);
-            dataChannel.removeEventListener('close', onClose);
-            // Reject if the transport was closed/errored while waiting,
-            // the dataChannel is no longer open, or a different connection
-            // attempt is now active (stale timeout from an earlier connect).
+        const attachDataChannelHandlers = (dataChannel: RTCDataChannel) => {
+          let detachOpenHandlers: (() => void) | undefined;
+          const onOpen = () => {
             if (
-              this.#state.status !== 'connecting' ||
-              this.#state.dataChannel !== dataChannel ||
-              dataChannel.readyState !== 'open'
+              this.#connectAttemptId !== attemptId ||
+              this.#state.dataChannel !== dataChannel
             ) {
-              // Transition to disconnected if this attempt is still the
-              // active one so that callers can retry connect() without
-              // needing to call close() first.
-              if (this.#state.dataChannel === dataChannel) {
-                this.close();
-              }
-              reject(
-                new Error(
-                  'Connection closed before session config was acknowledged',
-                ),
-              );
               return;
             }
+
             this.#state = {
-              status: 'connected',
+              status: 'connecting',
               peerConnection,
               dataChannel,
               callId,
             };
-            this.emit('connection_change', this.#state.status);
-            this._onOpen();
-            resolve();
-          };
-          const onConfigAck = (ackEvent: MessageEvent) => {
-            const parsed = JSON.parse(ackEvent.data);
-            if (parsed.type === 'session.updated') {
-              finish();
-            }
-          };
-          const onClose = () => {
-            finish();
-          };
-          timeoutId = setTimeout(() => {
-            if (!resolved) {
-              logger.warn(
-                'Timed out waiting for session.updated ack — resolving connect() anyway',
-              );
-              finish();
-            }
-          }, 5000);
-          dataChannel.addEventListener('message', onConfigAck);
-          dataChannel.addEventListener('close', onClose);
 
-          // Register the general message handler AFTER onConfigAck so that
-          // finish() resolves connect() before _onMessage emits the
-          // session.updated event to external listeners.
-          dataChannel.addEventListener('message', (event) => {
-            this._onMessage(event);
-            const { data: parsed, isGeneric } = parseRealtimeEvent(event);
-            if (!parsed || isGeneric) {
+            // Wait for session.updated acknowledgement before resolving connect().
+            // Without this, audio can flow to the server before config (instructions,
+            // tools, modalities) is applied, causing the server to use defaults.
+            let settled = false;
+            // eslint-disable-next-line prefer-const -- declared before finish() to avoid TDZ if a callback fires synchronously
+            let timeoutId: ReturnType<typeof setTimeout> | undefined;
+            const removeConfigAckListeners = () => {
+              if (timeoutId !== undefined) clearTimeout(timeoutId);
+              dataChannel.removeEventListener('message', onConfigAck);
+              dataChannel.removeEventListener('close', onClose);
+            };
+            const fail = (
+              error: unknown,
+              cleanupTransport = true,
+              reportError = true,
+            ) => {
+              if (settled) return;
+              settled = true;
+              removeConfigAckListeners();
+              rejectConnection(error);
+              const released = releaseConnectionAttempt();
+              if (
+                cleanupTransport &&
+                released &&
+                this.#state.dataChannel === dataChannel
+              ) {
+                this.#cleanupFailedConnection(error, reportError);
+              } else if (cleanupTransport && reportError) {
+                this.#reportError(error);
+              }
+            };
+            this.#cancelConnectionAttempt = () => {
+              fail(
+                new Error(
+                  'Connection closed before session config was acknowledged',
+                ),
+                false,
+              );
+            };
+            const isActiveConnection = () =>
+              this.#connectAttemptId === attemptId &&
+              this.#state.status === 'connected' &&
+              this.#state.dataChannel === dataChannel &&
+              dataChannel.readyState === 'open';
+            const finish = () => {
+              if (settled) return;
+              removeConfigAckListeners();
+              // Reject if the transport was closed/errored while waiting,
+              // the dataChannel is no longer open, or a different connection
+              // attempt is now active (stale timeout from an earlier connect).
+              if (
+                this.#state.status !== 'connecting' ||
+                this.#state.dataChannel !== dataChannel ||
+                dataChannel.readyState !== 'open'
+              ) {
+                const error = new Error(
+                  'Connection closed before session config was acknowledged',
+                );
+                fail(error);
+                return;
+              }
+              this.#state = {
+                status: 'connected',
+                peerConnection,
+                dataChannel,
+                callId,
+              };
+              if (this.#connectAttemptId === attemptId) {
+                this.#connectPromise = undefined;
+              }
+              try {
+                this.emit('connection_change', this.#state.status);
+                if (!isActiveConnection()) {
+                  fail(
+                    new Error(
+                      'Connection closed before session config was acknowledged',
+                    ),
+                  );
+                  return;
+                }
+                this._onOpen();
+                if (!isActiveConnection()) {
+                  fail(
+                    new Error(
+                      'Connection closed before session config was acknowledged',
+                    ),
+                  );
+                  return;
+                }
+              } catch (error) {
+                fail(error);
+                return;
+              }
+              shouldRestoreModel = false;
+              if (isActiveAttempt()) {
+                this.#cancelConnectionAttempt = undefined;
+              }
+              settled = true;
+              resolveConnection();
+            };
+            const onConfigAck = (ackEvent: MessageEvent) => {
+              const { data: parsed } = parseRealtimeEvent(ackEvent);
+              if (parsed?.type === 'session.updated') {
+                finish();
+              }
+            };
+            const onClose = () => {
+              finish();
+            };
+            timeoutId = setTimeout(() => {
+              if (!settled) {
+                logger.warn(
+                  'Timed out waiting for session.updated ack — resolving connect() anyway',
+                );
+                finish();
+              }
+            }, 5000);
+            dataChannel.addEventListener('message', onConfigAck);
+            dataChannel.addEventListener('close', onClose);
+
+            // Register the general message handler AFTER onConfigAck so that
+            // finish() resolves connect() before _onMessage emits the
+            // session.updated event to external listeners.
+            const onMessage = (event: MessageEvent) => {
+              if (
+                this.#connectAttemptId !== attemptId ||
+                this.#state.dataChannel !== dataChannel
+              ) {
+                return;
+              }
+              const { data: parsed } = parseRealtimeEvent(event);
+              if (parsed?.type === 'error' && !settled) {
+                // A server rejection during setup must not become a successful
+                // connection through the acknowledgement timeout fallback.
+                fail(parsed, true, false);
+                this._onMessage(event);
+                return;
+              }
+              this._onMessage(event);
+              if (
+                this.#connectAttemptId !== attemptId ||
+                this.#state.dataChannel !== dataChannel
+              ) {
+                return;
+              }
+              if (!parsed) {
+                return;
+              }
+
+              if (parsed.type === 'error') {
+                this.#responseCreateSequencer.handleResponseCreateError(parsed);
+              }
+
+              if (parsed.type === 'response.created') {
+                this.#cancelOngoingResponse = true;
+                this.#responseCreateSequencer.markResponseCreated();
+              } else if (parsed.type === 'response.done') {
+                this.#cancelOngoingResponse = false;
+                this.#responseCreateSequencer.markResponseDone();
+              }
+
+              if (parsed.type === 'session.created') {
+                this._tracingConfig =
+                  'tracing' in parsed.session
+                    ? (parsed.session.tracing ?? null)
+                    : null;
+                // Trying to turn on tracing after the session is created
+                const tracingConfig =
+                  typeof userSessionConfig.tracing === 'undefined'
+                    ? 'auto'
+                    : userSessionConfig.tracing;
+                this._updateTracingConfig(tracingConfig);
+              }
+            };
+            dataChannel.addEventListener('message', onMessage);
+            detachOpenHandlers = () => {
+              removeConfigAckListeners();
+              dataChannel.removeEventListener('message', onMessage);
+            };
+
+            try {
+              this.updateSessionConfig(userSessionConfig);
+            } catch (error) {
+              fail(error);
+            }
+          };
+
+          const onError = (event: Event) => {
+            if (
+              this.#connectAttemptId !== attemptId ||
+              this.#state.dataChannel !== dataChannel
+            ) {
               return;
             }
-
-            if (parsed.type === 'response.created') {
-              this.#ongoingResponse = true;
-            } else if (parsed.type === 'response.done') {
-              this.#ongoingResponse = false;
-            }
-
-            if (parsed.type === 'session.created') {
-              this._tracingConfig = parsed.session.tracing;
-              // Trying to turn on tracing after the session is created
-              const tracingConfig =
-                typeof userSessionConfig.tracing === 'undefined'
-                  ? 'auto'
-                  : userSessionConfig.tracing;
-              this._updateTracingConfig(tracingConfig);
-            }
-          });
-
-          this.updateSessionConfig(userSessionConfig);
-        });
-
-        dataChannel.addEventListener('error', (event) => {
-          this.close();
-          this._onError(event);
-          reject(event);
-        });
+            rejectConnection(event);
+            releaseConnectionAttempt();
+            this.#cleanupFailedConnection(event);
+          };
+          dataChannel.addEventListener('open', onOpen);
+          dataChannel.addEventListener('error', onError);
+          return () => {
+            dataChannel.removeEventListener('open', onOpen);
+            dataChannel.removeEventListener('error', onError);
+            detachOpenHandlers?.();
+          };
+        };
+        this.#detachDataChannelHandlers =
+          attachDataChannelHandlers(dataChannel);
 
         // set up audio playback
         const audioElement =
           this.options.audioElement ?? document.createElement('audio');
         audioElement.autoplay = true;
-        peerConnection.ontrack = (event) => {
+        this.#audioPlaybackHandler = (event) => {
           audioElement.srcObject = event.streams[0];
         };
+        peerConnection.ontrack = this.#audioPlaybackHandler;
 
         // get microphone stream
         const stream =
@@ -334,21 +534,104 @@ export class OpenAIRealtimeWebRTC
           (await navigator.mediaDevices.getUserMedia({
             audio: true,
           }));
-        peerConnection.addTrack(stream.getAudioTracks()[0]);
+        if (!isActiveAttempt()) {
+          if (!this.options.mediaStream) {
+            for (const track of stream.getAudioTracks()) {
+              try {
+                track.stop();
+              } catch (error) {
+                this.#reportError(error);
+              }
+            }
+          }
+          return;
+        }
+        const audioTracks = stream.getAudioTracks();
+        if (!this.options.mediaStream) {
+          this.#ownedAudioTracks = audioTracks;
+        }
+        peerConnection.addTrack(audioTracks[0]);
 
         if (this.options.changePeerConnection) {
           const originalPeerConnection = peerConnection;
-          peerConnection =
+          const changedPeerConnection =
             await this.options.changePeerConnection(peerConnection);
-          if (originalPeerConnection !== peerConnection) {
-            originalPeerConnection.onconnectionstatechange = null;
+          if (!isActiveAttempt()) {
+            return;
           }
-          attachConnectionStateHandler(peerConnection);
-          this.#state = { ...this.#state, peerConnection };
+          if (originalPeerConnection !== changedPeerConnection) {
+            const detachOriginalHandlers = this.#detachDataChannelHandlers;
+            let replacementChannel: RTCDataChannel;
+            try {
+              replacementChannel =
+                changedPeerConnection.createDataChannel('oai-events');
+            } catch (error) {
+              try {
+                changedPeerConnection.close();
+              } catch (cleanupError) {
+                this.#reportError(cleanupError);
+              }
+              throw error;
+            }
+            peerConnection = changedPeerConnection;
+            this.#state = {
+              ...this.#state,
+              peerConnection,
+              dataChannel: replacementChannel,
+            };
+            try {
+              this.#detachDataChannelHandlers =
+                attachDataChannelHandlers(replacementChannel);
+              if (!peerConnection.ontrack) {
+                peerConnection.ontrack = this.#audioPlaybackHandler;
+              }
+              attachConnectionStateHandler(peerConnection);
+              const senderTracks = peerConnection
+                .getSenders()
+                .map((sender) => sender.track);
+              const ownedAudioTracks = this.#ownedAudioTracks;
+              this.#ownedAudioTracks = ownedAudioTracks.filter((track) =>
+                senderTracks.includes(track),
+              );
+              for (const track of ownedAudioTracks) {
+                if (!senderTracks.includes(track)) {
+                  try {
+                    track.stop();
+                  } catch (error) {
+                    this.#reportError(error);
+                  }
+                }
+              }
+            } finally {
+              detachOriginalHandlers?.();
+              originalPeerConnection.onconnectionstatechange = null;
+              if (
+                originalPeerConnection.ontrack === this.#audioPlaybackHandler
+              ) {
+                originalPeerConnection.ontrack = null;
+              }
+              try {
+                dataChannel.close();
+              } finally {
+                originalPeerConnection.close();
+              }
+            }
+          } else {
+            attachConnectionStateHandler(peerConnection);
+          }
+        }
+        if (this.#muted) {
+          this.mute(true);
         }
 
         const offer = await peerConnection.createOffer();
+        if (!isActiveAttempt()) {
+          return;
+        }
         await peerConnection.setLocalDescription(offer);
+        if (!isActiveAttempt()) {
+          return;
+        }
 
         if (!offer.sdp) {
           throw new Error('Failed to create offer');
@@ -363,28 +646,59 @@ export class OpenAIRealtimeWebRTC
             'X-OpenAI-Agents-SDK': HEADERS['X-OpenAI-Agents-SDK'],
           },
         });
+        if (!isActiveAttempt()) {
+          return;
+        }
+
+        if (!sdpResponse.ok) {
+          // Without this the error body is passed to setRemoteDescription and
+          // surfaces as an opaque "Failed to parse SessionDescription", hiding
+          // the real cause (e.g. insufficient_quota, invalid ephemeral key).
+          const detail = await readSdpErrorDetail(sdpResponse);
+          if (!isActiveAttempt()) {
+            return;
+          }
+          throw new Error(
+            `Realtime call request failed with status ${sdpResponse.status}${detail}`,
+          );
+        }
 
         callId = sdpResponse.headers?.get('Location')?.split('/').pop();
         this.#state = { ...this.#state, callId };
 
+        const answerSdp = await sdpResponse.text();
+        if (!isActiveAttempt()) {
+          return;
+        }
         const answer: RTCSessionDescriptionInit = {
           type: 'answer',
-          sdp: await sdpResponse.text(),
+          sdp: answerSdp,
         };
 
         await peerConnection.setRemoteDescription(answer);
       } catch (error) {
-        this.close();
-        this._onError(error);
-        reject(error);
+        rejectConnection(error);
+        if (releaseConnectionAttempt()) {
+          this.#cleanupFailedConnection(error);
+        } else {
+          this.#reportError(error);
+        }
       }
-    }).finally(() => {
+    };
+
+    this.#cancelConnectionAttempt = () => {
+      rejectConnection(new Error('Connection closed before setup completed'));
+      releaseConnectionAttempt();
+    };
+    this.#connectPromise = connectionReady.finally(() => {
       // Only clear if this is still the active connection attempt.
       // A newer connect() may have already replaced #connectPromise.
       if (this.#connectAttemptId === attemptId) {
         this.#connectPromise = undefined;
+        this.#cancelConnectionAttempt = undefined;
       }
     });
+    void prepareConnection();
     return this.#connectPromise;
   }
 
@@ -395,6 +709,34 @@ export class OpenAIRealtimeWebRTC
    * @param event - The event to send.
    */
   sendEvent(event: RealtimeClientMessage): void {
+    this.#assertConnected();
+
+    if (event.type === 'response.create') {
+      this.#responseCreateSequencer.requestResponseCreate(event, {
+        manual: true,
+      });
+      return;
+    }
+
+    if (event.type === 'response.cancel') {
+      this.#responseCreateSequencer.beginCancelResponse();
+    }
+
+    this.#sendEventNow(event);
+  }
+
+  override requestResponse(response?: Record<string, any>): void {
+    this.#assertConnected();
+    this.#responseCreateSequencer.requestResponseCreate(
+      {
+        type: 'response.create',
+        ...(response ? { response } : {}),
+      },
+      { manual: response !== undefined },
+    );
+  }
+
+  #assertConnected(): void {
     if (
       !this.#state.dataChannel ||
       this.#state.dataChannel.readyState !== 'open'
@@ -403,7 +745,55 @@ export class OpenAIRealtimeWebRTC
         'WebRTC data channel is not connected. Make sure you call `connect()` before sending events.',
       );
     }
-    this.#state.dataChannel.send(JSON.stringify(event));
+  }
+
+  #sendEventNow(event: RealtimeClientMessage): void {
+    this.#assertConnected();
+    this.#state.dataChannel!.send(JSON.stringify(event));
+  }
+
+  #handlePeerConnectionStateChange(connection: RTCPeerConnection): void {
+    if (this.#state.peerConnection !== connection) {
+      return;
+    }
+
+    switch (connection.connectionState) {
+      case 'connected':
+        this.#clearPeerConnectionDisconnectedTimeout();
+        break;
+      case 'disconnected':
+        this.#schedulePeerConnectionDisconnectedClose(connection);
+        break;
+      case 'failed':
+      case 'closed':
+        this.#clearPeerConnectionDisconnectedTimeout();
+        this.close();
+        break;
+      // 'new' and 'connecting' are intermediate states and do not require action here.
+    }
+  }
+
+  #schedulePeerConnectionDisconnectedClose(
+    connection: RTCPeerConnection,
+  ): void {
+    this.#clearPeerConnectionDisconnectedTimeout();
+    this.#peerConnectionDisconnectedTimeout = setTimeout(() => {
+      if (
+        this.#state.peerConnection === connection &&
+        connection.connectionState === 'disconnected'
+      ) {
+        this.close();
+      }
+    }, PEER_CONNECTION_DISCONNECTED_GRACE_MS);
+  }
+
+  #clearPeerConnectionDisconnectedTimeout(): void {
+    if (this.#peerConnectionDisconnectedTimeout === undefined) {
+      return;
+    }
+
+    clearTimeout(this.#peerConnectionDisconnectedTimeout);
+    this.#peerConnectionDisconnectedTimeout = undefined;
   }
 
   /**
@@ -423,35 +813,70 @@ export class OpenAIRealtimeWebRTC
   }
 
   protected override _afterAudioDoneEvent() {
-    this.#ongoingResponse = false;
+    this.#cancelOngoingResponse = false;
   }
 
   /**
    * Close the connection to the Realtime API and disconnects the underlying WebRTC connection.
    */
   close() {
-    if (this.#state.dataChannel) {
-      this.#state.dataChannel.close();
+    this.#clearPeerConnectionDisconnectedTimeout();
+    this.#cancelConnectionAttempt?.();
+    const { dataChannel, peerConnection } = this.#state;
+    const ownedAudioTracks = this.#ownedAudioTracks;
+    const audioPlaybackHandler = this.#audioPlaybackHandler;
+    const detachDataChannelHandlers = this.#detachDataChannelHandlers;
+    this.#ownedAudioTracks = [];
+    this.#audioPlaybackHandler = undefined;
+    this.#detachDataChannelHandlers = undefined;
+    const shouldNotify = this.#state.status !== 'disconnected';
+
+    this.#state = {
+      status: 'disconnected',
+      peerConnection: undefined,
+      dataChannel: undefined,
+      callId: undefined,
+    };
+
+    let cleanupError: unknown;
+    const runCleanup = (cleanup: () => void) => {
+      try {
+        cleanup();
+      } catch (error) {
+        cleanupError ??= error;
+      }
+    };
+
+    runCleanup(() => this.#responseCreateSequencer.releaseWaiters());
+    this.#cancelOngoingResponse = false;
+    runCleanup(() => detachDataChannelHandlers?.());
+    if (dataChannel) {
+      runCleanup(() => dataChannel.close());
     }
 
-    if (this.#state.peerConnection) {
-      const peerConnection = this.#state.peerConnection;
-      peerConnection.onconnectionstatechange = null;
-      peerConnection.getSenders().forEach((sender) => {
-        sender.track?.stop();
+    for (const track of ownedAudioTracks) {
+      runCleanup(() => track.stop());
+    }
+
+    if (peerConnection) {
+      runCleanup(() => {
+        peerConnection.onconnectionstatechange = null;
       });
-      peerConnection.close();
+      runCleanup(() => {
+        if (peerConnection.ontrack === audioPlaybackHandler) {
+          peerConnection.ontrack = null;
+        }
+      });
+      runCleanup(() => peerConnection.close());
     }
 
-    if (this.#state.status !== 'disconnected') {
-      this.#state = {
-        status: 'disconnected',
-        peerConnection: undefined,
-        dataChannel: undefined,
-        callId: undefined,
-      };
-      this.emit('connection_change', this.#state.status);
-      this._onClose();
+    if (shouldNotify) {
+      runCleanup(() => this.emit('connection_change', this.#state.status));
+      runCleanup(() => this._onClose());
+    }
+
+    if (cleanupError) {
+      throw cleanupError;
     }
   }
 
@@ -460,15 +885,39 @@ export class OpenAIRealtimeWebRTC
    * stops talking.
    */
   interrupt() {
-    if (this.#ongoingResponse) {
-      this.sendEvent({
+    if (
+      this.#cancelOngoingResponse &&
+      this.#responseCreateSequencer.beginCancelResponse()
+    ) {
+      this.#sendEventNow({
         type: 'response.cancel',
       });
-      this.#ongoingResponse = false;
+      this.#cancelOngoingResponse = false;
     }
 
-    this.sendEvent({
+    this.#sendEventNow({
       type: 'output_audio_buffer.clear',
     });
   }
+}
+
+async function readSdpErrorDetail(response: Response): Promise<string> {
+  try {
+    const text = await response.text();
+    if (text) {
+      try {
+        const message = JSON.parse(text)?.error?.message;
+        if (typeof message === 'string' && message) {
+          return `: ${message}`;
+        }
+      } catch {
+        // Non-JSON body — fall through to the raw text below.
+      }
+      return `: ${text}`;
+    }
+  } catch {
+    // Ignore response body read failures and use the status text below.
+  }
+
+  return response.statusText ? `: ${response.statusText}` : '';
 }

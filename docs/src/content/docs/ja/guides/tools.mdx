@@ -1,291 +1,531 @@
 ---
 title: ツール
 description: Provide your agents with capabilities via hosted tools or custom function tools
+canonicalHeadingIds:
+  - depth: 2
+    id: 'tool-categories'
+    aliases:
+      - 'ツールのカテゴリー'
+  - depth: 3
+    id: '1-hosted-tools-openai-responses-api'
+    aliases:
+      - '1-組み込みツールhostedopenai-responses-api'
+  - depth: 3
+    id: '2-built-in-execution-tools'
+    aliases:
+      - '2-組み込み実行ツール'
+  - depth: 4
+    id: 'computer-tool-specifics'
+    aliases:
+      - 'コンピュータツールの詳細'
+      - 'コンピューターツールの詳細'
+  - depth: 5
+    id: 'pending-computer-safety-checks'
+    aliases:
+      - '保留中のコンピュータ安全性チェック'
+      - '保留中のコンピューター安全性チェック'
+  - depth: 4
+    id: 'shell-tool-specifics'
+    aliases:
+      - 'シェルツールの詳細'
+      - 'shell-ツールの詳細'
+  - depth: 4
+    id: 'apply-patch-tool-specifics'
+    aliases:
+      - 'パッチ適用ツールの詳細'
+  - depth: 3
+    id: '3-function-tools'
+    aliases:
+      - '3-関数ツール'
+  - depth: 4
+    id: 'options-reference'
+    aliases:
+      - 'オプションリファレンス'
+  - depth: 4
+    id: 'conditional-tool-availability'
+    aliases:
+      - '条件付きのツール可用性'
+      - '条件付きツール可用性'
+      - '条件付きのツールの利用可否'
+      - '条件付きのツール利用可否'
+      - '条件付きのツール提供'
+  - depth: 4
+    id: 'sdk-only-custom-data'
+    aliases:
+      - 'sdk-専用のカスタムデータ'
+      - 'sdk-専用カスタムデータ'
+  - depth: 4
+    id: 'function-tool-timeouts'
+    aliases:
+      - '関数ツールのタイムアウト'
+  - depth: 4
+    id: 'nonstrict-jsonschema-tools'
+    aliases:
+      - '非-strict-json-スキーマツール'
+      - '非-strict-の-json-スキーマツール'
+      - '非-strict-モードの-json-schema-ツール'
+      - '非-strict-モードの-json-スキーマツール'
+      - '非厳格な-json-スキーマツール'
+  - depth: 4
+    id: 'deferred-tool-loading-with-tool-search'
+    aliases:
+      - 'ツール検索による遅延ツール読み込み'
+      - 'ツール検索によるツールの遅延読み込み'
+  - depth: 3
+    id: '4-agents-as-tools'
+    aliases: []
+  - depth: 4
+    id: 'streaming-events-from-agent-tools'
+    aliases:
+      - 'エージェントツールからのストリーミングイベント'
+      - 'エージェントツールからのイベントのストリーミング'
+  - depth: 3
+    id: '5-mcp-servers'
+    aliases:
+      - '5-mcp-サーバー'
+  - depth: 3
+    id: '6-experimental-codex-tool'
+    aliases:
+      - '6-実験的機能codex-ツール'
+  - depth: 2
+    id: 'programmatic-tool-calling'
+    aliases:
+      - 'プログラムによるツール呼び出し'
+  - depth: 2
+    id: 'tool-strategy-and-best-practices'
+    aliases:
+      - 'ツール戦略とベストプラクティス'
+  - depth: 3
+    id: 'tool-use-behavior'
+    aliases:
+      - 'ツール使用時の動作'
+  - depth: 3
+    id: 'best-practices'
+    aliases:
+      - 'ベストプラクティス'
+  - depth: 2
+    id: 'related-guides'
+    aliases:
+      - '関連ガイド'
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import toolsFunctionExample from '../../../../../../examples/docs/tools/functionTools.ts?raw';
 import toolsHostedToolsExample from '../../../../../../examples/docs/tools/hostedTools.ts?raw';
 import localBuiltInToolsExample from '../../../../../../examples/docs/tools/localBuiltInTools.ts?raw';
+import computerSafetyChecksExample from '../../../../../../examples/docs/tools/computerSafetyChecks.ts?raw';
 import nonStrictSchemaTools from '../../../../../../examples/docs/tools/nonStrictSchemaTools.ts?raw';
+import toolSearchExample from '../../../../../../examples/docs/tools/toolSearch.ts?raw';
 import agentsAsToolsExample from '../../../../../../examples/docs/tools/agentsAsTools.ts?raw';
 import agentsAsToolsStreamingExample from '../../../../../../examples/docs/tools/agentsAsToolsStreaming.ts?raw';
 import agentToolRunContextExample from '../../../../../../examples/docs/tools/agentToolRunContext.ts?raw';
 import mcpLocalServer from '../../../../../../examples/docs/tools/mcpLocalServer.ts?raw';
 import codexToolExample from '../../../../../../examples/docs/tools/codexTool.ts?raw';
 import codexRunContextThreadExample from '../../../../../../examples/docs/tools/codexRunContextThread.ts?raw';
+import programmaticToolCallingExample from '../../../../../../examples/docs/tools/programmaticToolCalling.ts?raw';
 
-ツールを使うと、Agent は **アクションを実行** できます。データ取得、外部 API 呼び出し、コード実行、さらにはコンピュータ操作まで可能です。JavaScript / TypeScript SDK は 6 つのカテゴリーをサポートしています:
+ツールを使うと、エージェントはデータの取得、外部 API の呼び出し、コードの実行、さらにはコンピュータの操作といった **アクションを実行** できます。JavaScript/TypeScript SDK は、次の 7 つのカテゴリーをサポートしています。
 
-1. **OpenAI がホストするツール** – OpenAI サーバー上でモデルと並行して実行されます。_(Web 検索、ファイル検索、Code Interpreter、画像生成)_
-2. **組み込み実行ツール** – SDK が提供する、モデル外で実行されるツールです。_(コンピュータ操作 と apply_patch はローカル実行、shell はローカルまたはホストされたコンテナで実行可能)_
-3. **関数ツール** – 任意のローカル関数を JSON schema でラップし、LLM から呼び出せるようにします
-4. **Agents as tools** – Agent 全体を呼び出し可能なツールとして公開します
-5. **MCP サーバー** – Model context protocol のサーバー（ローカルまたはリモート）を接続します
-6. **実験的: Codex ツール** – Codex SDK を関数ツールとしてラップし、ワークスペース対応タスクを実行します
+> [エージェント](/openai-agents-js/ja/guides/agents)を読み、どのエージェントにタスクを担当させるかが決まったら、このページで機能の追加方法を確認してください。委譲パターンをまだ検討している場合は、[エージェントオーケストレーション](/openai-agents-js/ja/guides/multi-agent)を参照してください。
+
+1. **OpenAI がホストするツール** – OpenAI のサーバー上でモデルとともに実行されます。 _（Web 検索、ファイル検索、Code Interpreter、画像生成、ツール検索）_
+2. **組み込み実行ツール** – モデルの外部で実行される、SDK が提供するツールです。 _（コンピュータ操作と apply_patch はローカルで実行されます。シェルはローカルまたはホスト型コンテナで実行できます）_
+3. **関数ツール** – 任意のローカル関数を JSON スキーマでラップし、LLM が呼び出せるようにします。
+4. **Agents as tools** – エージェント全体を呼び出し可能なツールとして公開します。
+5. **MCP サーバー** – Model Context Protocol サーバー（ローカルまたはリモート）を接続します。
+6. **サンドボックス機能** – ワークスペースをスコープとするシェル、ファイルシステム、スキル、メモリ、コンパクションのツールを `SandboxAgent` に追加します。
+7. **実験的機能：Codex ツール** – Codex SDK を関数ツールとしてラップし、ワークスペースを認識したタスクを実行します。
 
 ---
 
-## ツールカテゴリー
+## ツールのカテゴリー
 
-このガイドの残りでは、まず各ツールカテゴリーを説明し、その後に横断的なツール選択とプロンプト設計のガイダンスをまとめます。
+このガイドの以降のセクションでは、まず各ツールカテゴリーを説明し、その後でカテゴリーに共通するツール選択とプロンプト作成の指針をまとめます。
 
-### 1. 組み込みツール（OpenAI Responses API）
+### 1. 組み込みツール（Hosted）（OpenAI Responses API）
 
-`OpenAIResponsesModel` を使う場合、次の組み込みツールを追加できます:
+`OpenAIResponsesModel` を使う場合は、次の組み込みツールを追加できます。
 
-| ツール              | Type 文字列          | 用途                                          |
-| ------------------- | -------------------- | --------------------------------------------- |
-| Web 検索            | `'web_search'`       | インターネット検索                            |
-| ファイル / 取得検索 | `'file_search'`      | OpenAI 上でホストされたベクトルストアをクエリ |
-| Code Interpreter    | `'code_interpreter'` | サンドボックス環境でコードを実行              |
-| 画像生成            | `'image_generation'` | テキストに基づいて画像を生成                  |
+| ツール | 型を表す文字列 | 用途 |
+| --- | --- | --- |
+| Web 検索 | `'web_search'` | インターネット検索。 |
+| ファイル検索 / 情報検索 | `'file_search'` | OpenAI がホストするベクトルストアへのクエリ。 |
+| Code Interpreter | `'code_interpreter'` | サンドボックス環境でのコード実行。 |
+| 画像生成 | `'image_generation'` | テキストに基づく画像生成。 |
+| ツール検索 | `'tool_search'` | 遅延読み込みの関数ツール、名前空間、検索可能な MCP ツールの実行時読み込み。 |
+| プログラムによるツール呼び出し | `'programmatic_tool_calling'` | 対象ツールを連携させる、モデルが生成した JavaScript の実行。 |
 
-<Code lang="typescript" code={toolsHostedToolsExample} title="Hosted tools" />
+<Code
+  lang="typescript"
+  code={toolsHostedToolsExample}
+  title="組み込みツール（Hosted）"
+/>
 
-SDK は、Hosted tool 定義を返すヘルパー関数を提供します:
+SDK は、組み込みツール（Hosted）の定義を返すヘルパー関数を提供しています。
 
-| ヘルパー関数                    | メモ                                                                                                                                                                  |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `webSearchTool(options?)`       | `searchContextSize`、`userLocation`、`filters.allowedDomains` などの JS 向けオプション                                                                                |
-| `fileSearchTool(ids, options?)` | 第 1 引数に 1 つ以上のベクトルストア ID を受け取り、`maxNumResults`、`includeSearchResults`、`rankingOptions`、filters などのオプションを追加可能                     |
-| `codeInterpreterTool(options?)` | `container` 未指定時は自動管理コンテナがデフォルト                                                                                                                    |
-| `imageGenerationTool(options?)` | `model`、`size`、`quality`、`background`、`inputFidelity`、`inputImageMask`、`moderation`、`outputCompression`、`partialImages`、出力形式などの画像生成設定をサポート |
+| ヘルパー関数 | 補足 |
+| --- | --- |
+| `webSearchTool(options?)` | `searchContextSize`、`userLocation`、`filters.allowedDomains`、`searchContentTypes`、`imageSettings` など、JS で使いやすいオプションを提供します。 |
+| `fileSearchTool(ids, options?)` | 第 1 引数として 1 つ以上のベクトルストア ID を受け取り、さらに `maxNumResults`、`includeSearchResults`、`rankingOptions`、フィルターなどのオプションを受け取ります。 |
+| `codeInterpreterTool(options?)` | `container` を指定しない場合、デフォルトで自動管理コンテナを使用します。 |
+| `imageGenerationTool(options?)` | `model`、`size`、`quality`、`background`、`inputFidelity`、`inputImageMask`、`moderation`、`outputCompression`、`partialImages`、出力形式などの画像生成設定をサポートします。 |
+| `toolSearchTool(options?)` | 組み込みの `tool_search` ヘルパーを追加します。遅延読み込みの関数ツール、または `deferLoading: true` を設定したリモート MCP サーバーツールと組み合わせてください。デフォルトのホスト型実行、または `execution: 'client'` と `execute` によるクライアント実行をサポートします。 |
+| `programmaticToolCallingTool()` | プログラムによるツール呼び出しを有効にします。`allowedCallers` に `'programmatic'` を含むツールと組み合わせてください。 |
 
-これらのヘルパーは、JavaScript / TypeScript 向けのオプション名を基盤の OpenAI Responses API ツール payload にマッピングします。完全なツール schema や ranking options、semantic filters などの高度なオプションは、OpenAI 公式ドキュメントを参照してください。
+これらのヘルパーは、JavaScript/TypeScript で使いやすいオプション名を、基盤となる OpenAI Responses API のツールペイロードにマッピングします。画像検索結果をリクエストするには、`webSearchTool({ searchContentTypes })` に `'image'` を含めてください。`imageSettings.maxResults` には正の数を指定して画像の件数をリクエストし、`imageSettings.caption` を使ってキャプションが利用可能な場合に取得するようリクエストします。`searchContentTypes` に `'image'` が含まれている場合、SDK は常に元の Web 検索結果をリクエストし、返された画像の URL とメタデータを Web 検索呼び出しアイテムの `providerData.results` に公開します。
+
+ツールの完全なスキーマやランキングオプション、セマンティックフィルターなどの高度なオプションについては、公式の [OpenAI ツールガイド](https://developers.openai.com/api/docs/guides/tools)を参照してください。画像結果のフィールドについては公式の [Web 検索ガイド](https://developers.openai.com/api/docs/guides/tools-web-search#image-search-results)、現在の組み込みツール検索フローと利用可能なモデルについては公式の[ツール検索ガイド](https://developers.openai.com/api/docs/guides/tools-tool-search)、対応モデルと通信レベルの動作については公式の[プログラムによるツール呼び出しガイド](https://developers.openai.com/api/docs/guides/tools-programmatic-tool-calling)を参照してください。
 
 ---
 
 ### 2. 組み込み実行ツール
 
-これらのツールは SDK に組み込まれていますが、実行はモデル応答自体の外側で行われます:
+これらのツールは SDK に組み込まれていますが、実行はモデルのレスポンス自体の外部で行われます。
 
-- **コンピュータ操作** – `Computer` インターフェースを実装し、`computerTool()` に渡します。これは常に、あなたが提供するローカルの `Computer` 実装に対して実行されます
-- **Shell** – ローカルの `Shell` 実装を提供するか、`shellTool({ environment })` で Hosted container 環境を設定します
-- **Apply patch** – `Editor` インターフェースを実装し、`applyPatchTool()` に渡します。これは常に、あなたが提供するローカルの `Editor` 実装に対して実行されます
+- **コンピュータ操作** – `Computer` インターフェースを実装し、`computerTool()` に渡します。常に、提供したローカルの `Computer` 実装に対して実行されます。
+- **シェル** – ローカルの `Shell` 実装を提供するか、`shellTool({ environment })` でホスト型コンテナ環境を設定します。
+- **パッチ適用** – `Editor` インターフェースを実装し、`applyPatchTool()` に渡します。常に、提供したローカルの `Editor` 実装に対して実行されます。
+- **サンドボックスのシェルとファイルシステムのツール** – サンドボックスのワークスペース内でアクションを実行する場合は、`SandboxAgent` で `shell()`、`filesystem()`、`skills()`、`memory()`、`compaction()` を使います。
 
-ツール呼び出し自体は引き続きモデルが要求しますが、実際の処理はアプリケーションまたは設定済み実行環境が行います。
+ツール呼び出しを要求するのは引き続きモデルですが、処理を実行するのはアプリケーションまたは設定された実行環境です。
+
+サンドボックス機能のツールは、プロセス全体で使う組み込みツールとは異なり、現在の `SandboxAgent` の実行で使用中のサンドボックスセッションに紐づいています。アプリケーションプロセスではなく、エージェントの隔離されたワークスペースをツールの操作対象にする場合は、サンドボックスエージェントの[クイックスタート](/openai-agents-js/ja/guides/sandbox-agents)を参照してください。
 
 <Code
   lang="typescript"
   code={localBuiltInToolsExample}
-  title="Built-in execution tools"
+  title="組み込み実行ツール"
 />
 
-#### Computer ツールの詳細
+#### コンピュータツールの詳細
 
-`computerTool()` は次のいずれかを受け取ります:
+`computerTool()` は、次のいずれかを受け取ります。
 
 - 具体的な `Computer` インスタンス
 - 実行ごとに `Computer` を作成する初期化関数
-- 実行スコープのセットアップ / クリーンアップが必要な場合の `{ create, dispose }` を持つ provider オブジェクト
+- 実行単位のセットアップと後処理が必要な場合に使う、`{ create, dispose }` を持つプロバイダーオブジェクト
 
-コンピュータ操作をユーザー確認で一時停止したい場合は `needsApproval` を使い、コンピュータ操作中に発生した保留中の安全性チェックを承認または拒否したい場合は `onSafetyCheck` を使います。
+OpenAI の現在のコンピュータ操作方式を使うには、[`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol) などのコンピュータ操作に対応したモデルを設定してください。リクエストのモデルが明示されている場合、SDK は一般提供（GA）版の組み込み `computer` ツール形式を送信します。実際に使われるモデルが保存済みプロンプトや別の古い連携から引き続き決まる場合、SDK は互換性のために従来の `computer_use_preview` 通信形式を維持します。ただし、`modelSettings.toolChoice: 'computer'` で GA 版の方式を明示的に選択した場合は除きます。
 
-#### Shell ツールの詳細
+GA 版のコンピュータ呼び出しでは、1 つの `computer_call` に複数の `actions[]` をまとめて含めることができます。SDK はそれらを順番に実行し、各アクションに対して `needsApproval` を評価し、最後のスクリーンショットをツール出力として返します。`interruption.rawItem` から承認 UI を構築する場合は、`actions` が存在すればそれを読み取り、従来のプレビュー版アイテムでは `action` にフォールバックしてください。
 
-`shellTool()` には 2 つのモードがあります:
+影響の大きいコンピュータ操作をユーザーの確認のために一時停止する場合は `needsApproval` を使い、コンピュータ呼び出しに対して報告された保留中の安全性チェックを確認済みにするか、呼び出しを拒否する場合は `onSafetyCheck` を使います。モデル側のガイダンスと移行の詳細については、公式の [OpenAI コンピュータ操作ガイド](https://developers.openai.com/api/docs/guides/tools-computer-use/)と[移行に関する注記](https://developers.openai.com/api/docs/guides/tools-computer-use/#migration-from-computer-use-preview)を参照してください。
 
-- ローカルモード: `shell` を指定し、必要に応じて `environment: { type: 'local', skills }` に加え、`needsApproval` と `onApproval` で自動承認処理を設定
-- Hosted container モード: `type: 'container_auto'` または `type: 'container_reference'` を持つ `environment` を指定
+##### 保留中のコンピュータ安全性チェック
 
-ローカルモードでは、`environment.skills` により、`name`、`description`、ファイルシステム `path` でローカル skills をマウントできます。
+Responses API は、アプリケーションが確認すべき懸念事項を示すために、`computer_call` に `pending_safety_checks` を含めることがあります。各チェックには `id` と、省略可能な `code` および `message` フィールドがあり、懸念事項の種類と詳細を示します。これらのチェックは API から提供されます。`pending_safety_checks` と `acknowledged_safety_checks` については [Responses API リファレンス](https://developers.openai.com/api/reference/resources/responses/methods/create)を、アプリケーションレベルの予防措置については[コンピュータ操作の安全性に関するガイダンス](https://developers.openai.com/api/docs/guides/tools-computer-use#run-safely)を参照してください。
 
-Hosted container モードでは、`shellTool({ environment })` を次のいずれかで設定します:
+懸念事項が報告されたコンピュータ呼び出しを続行するかどうかを決めるには、`computerTool({ onSafetyCheck })` を設定します。JavaScript SDK は、`id` と `code` の値が空でないチェックをこのコールバックに渡し、いずれかの値が欠けているチェックは無視します。SDK は、これらの要件を満たすチェックが少なくとも 1 つある場合にのみ、呼び出しのアクションを実行する前にコールバックを呼び出します。
 
-- `type: 'container_auto'` で実行用の管理コンテナを作成
-- `type: 'container_reference'` で `containerId` により既存コンテナを再利用
+コールバックは `{ runContext, pendingSafetyChecks, toolCall }` を受け取り、`pendingSafetyChecks` で渡されたチェックを処理します。
 
-Hosted `container_auto` 環境は次をサポートします:
+- `true` を返すと、コールバックに渡されたすべてのチェックを確認済みとし、実行を許可します。
+- `false` を返すと、アクションやスクリーンショットの取得が実行される前に呼び出しを拒否します。SDK は拒否の結果を返し、エージェントの実行を継続します。
+- `acknowledgedSafetyChecks`（または `acknowledged_safety_checks`）を含むオブジェクトを返すと、指定したチェックを確認済みとし、実行を許可します。一部のチェックだけを含むリストや空のリストを返しても、呼び出しは拒否されません。
+- `undefined` を返すか、値を返さなかった場合は、確認済みにせず実行を許可します。
 
-- `domainSecrets` を使った allowlist を含む `networkPolicy`
-- アップロード済みファイルをマウントする `fileIds`
-- コンテナサイズ指定の `memoryLimit`
-- `skill_reference` またはインライン zip bundle による `skills`
+`onSafetyCheck` を省略した場合、SDK は実行を続行し、チェックは未確認のままになります。SDK が自動的に人間に確認を求めることはありません。SDK が転送するチェックの確認をアプリケーションで必須にする場合は、コールバックを明示的に設定してください。たとえば、次の保守的なポリシーでは、コールバックに渡されたすべての呼び出しを拒否します。
 
-Hosted shell 環境では、実行がローカルプロセスではなく Hosted container 環境で行われるため、`shell`、`needsApproval`、`onApproval` は受け付けません。
+<Code
+  lang="typescript"
+  code={computerSafetyChecksExample}
+  title="懸念事項が報告されたコンピュータ呼び出しの拒否"
+/>
 
-エンドツーエンドの使用例は `examples/tools/local-shell.ts`、`examples/tools/container-shell-skill-ref.ts`、`examples/tools/container-shell-inline-skill.ts` を参照してください。
+確認済みの呼び出しを許可するには、この例のコールバックを、`pendingSafetyChecks` と提案された `toolCall` をアプリケーションの確認担当者に提示し、判断を待って、その判断を返すコールバックに置き換えてください。不明なチェックコードも、確認が必要なものとして扱ってください。
 
-#### Apply-patch ツールの詳細
+保留中のチェックがないコンピュータ呼び出しでは、このコールバックは呼び出されません。人間の判断を受け取るには、コールバックでそのやり取りを実装し、判断を返す必要があります。`onSafetyCheck` は、[人間の介入（HITL）](/openai-agents-js/ja/guides/human-in-the-loop)で説明している一時停止と再開のフローを使いません。`onSafetyCheck` を呼び出さない呼び出しも含め、コンピュータ操作にその承認フローが必要な場合は、`needsApproval` を使ってください。
 
-`applyPatchTool()` は `shellTool()` のローカル承認フローを踏襲します。ファイル編集前に一時停止するには `needsApproval`、アプリレベルのコールバックで自動承認 / 拒否するには `onApproval` を使います。
+#### シェルツールの詳細
+
+`shellTool()` には 2 つのモードがあります。
+
+- ローカルモード：`shell` を指定します。必要に応じて `environment: { type: 'local', skills }` を指定し、承認の自動処理には `needsApproval` と `onApproval` を指定します。
+- ホスト型コンテナモード：`type: 'container_auto'` または `type: 'container_reference'` を含む `environment` を指定します。
+
+ローカルモードでは、`environment.skills` により、`name`、`description`、ファイルシステム上の `path` を使ってローカルのスキルをマウントできます。
+
+ホスト型コンテナモードでは、`shellTool({ environment })` を次のいずれかで設定します。
+
+- `type: 'container_auto'`：実行用のマネージドコンテナを作成します。
+- `type: 'container_reference'`：`containerId` で既存のコンテナを再利用します。
+
+ホスト型の `container_auto` 環境は、次をサポートしています。
+
+- `domainSecrets` を含む許可リストなどの `networkPolicy`
+- アップロード済みファイルをマウントするための `fileIds`
+- コンテナのサイズを設定するための `memoryLimit`
+- `skill_reference` またはインラインの zip バンドルで指定する `skills`
+
+ホスト型シェル環境は `shell`、`needsApproval`、`onApproval` を受け付けません。実行がローカルプロセスではなく、ホスト型コンテナ環境で行われるためです。
+
+一連の使用方法については、`examples/tools/local-shell.ts`、`examples/tools/container-shell-skill-ref.ts`、`examples/tools/container-shell-inline-skill.ts` を参照してください。
+
+#### パッチ適用ツールの詳細
+
+`applyPatchTool()` は、`shellTool()` と同じローカル承認フローを提供します。ファイル編集の前に一時停止するには `needsApproval` を使い、アプリケーションレベルのコールバックで自動的に承認または拒否するには `onApproval` を使います。
 
 ---
 
 ### 3. 関数ツール
 
-`tool()` ヘルパーを使うと、**任意の** 関数をツールにできます。
+`tool()` ヘルパーを使うと、 **任意の** 関数をツールに変換できます。
 
 <Code
   lang="typescript"
   code={toolsFunctionExample}
-  title="Function tool with Zod parameters"
+  title="Zod パラメーターを使った関数ツール"
 />
 
 #### オプションリファレンス
 
-| フィールド             | 必須   | 説明                                                                                                                                                                                                                                                |
-| ---------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`                 | いいえ | 関数名（例: `get_weather`）がデフォルト                                                                                                                                                                                                             |
-| `description`          | はい   | LLM に表示される、明確で人間が読める説明                                                                                                                                                                                                            |
-| `parameters`           | はい   | Zod schema または生の JSON schema オブジェクト。Zod parameters は自動で **strict** モードを有効化                                                                                                                                                   |
-| `strict`               | いいえ | `true`（デフォルト）の場合、引数検証に失敗すると SDK はモデルエラーを返します。あいまい一致を許可するには `false`                                                                                                                                   |
-| `execute`              | はい   | `(args, context, details) => string \| unknown \| Promise<...>` – ビジネスロジック。文字列以外の出力はモデル向けに serialize されます。`context` は任意の `RunContext`、`details` は `toolCall`、`resumeState`、`signal` などのメタデータを含みます |
-| `errorFunction`        | いいえ | 内部エラーをユーザー可視文字列に変換するカスタムハンドラー `(context, error) => string`                                                                                                                                                             |
-| `timeoutMs`            | いいえ | 呼び出しごとのタイムアウト（ミリ秒）。0 より大きく `2147483647` 以下である必要があります                                                                                                                                                            |
-| `timeoutBehavior`      | いいえ | タイムアウトモード: `error_as_result`（デフォルト）はモデル可視のタイムアウトメッセージを返し、`raise_exception` は `ToolTimeoutError` を投げます                                                                                                   |
-| `timeoutErrorFunction` | いいえ | `timeoutBehavior` が `error_as_result` のときのタイムアウト出力用カスタムハンドラー `(context, timeoutError) => string`                                                                                                                             |
-| `needsApproval`        | いいえ | 実行前に人間の承認を要求。[人間の介入（HITL）](/openai-agents-js/ja/guides/human-in-the-loop) を参照                                                                                                                                                |
-| `isEnabled`            | いいえ | 実行ごとにツール公開を条件付きにします。boolean または predicate を受け付けます                                                                                                                                                                     |
-| `inputGuardrails`      | いいえ | ツール実行前に動作するガードレール。reject または throw 可能。[ガードレール](/openai-agents-js/ja/guides/guardrails#tool-guardrails) を参照                                                                                                         |
-| `outputGuardrails`     | いいえ | ツール実行後に動作するガードレール。reject または throw 可能。[ガードレール](/openai-agents-js/ja/guides/guardrails#tool-guardrails) を参照                                                                                                         |
+| フィールド | 必須 | 説明 |
+| --- | --- | --- |
+| `name` | いいえ | デフォルトは関数名です（例：`get_weather`）。 |
+| `description` | はい | LLM に提示する、明確で人間が読める説明です。 |
+| `parameters` | はい | Zod スキーマ、サポート対象の Standard Schema 値、または元の JSON Schema オブジェクトです。検証スキーマは自動的に **厳格** モードを有効にします。 |
+| `strict` | いいえ | `true`（デフォルト）の場合、引数の検証に失敗すると、SDK はモデルにエラーを返します。曖昧一致を使うには `false` に設定します。 |
+| `execute` | はい | `(args, context, details) => string \| unknown \| Promise<...>` – ビジネスロジックを実装します。文字列以外の出力は、モデル向けにシリアライズされます。`context` は省略可能な `RunContext` です。`details` には `toolCall`、`resumeState`、`signal` などのメタデータが含まれます。 |
+| `allowedCallers` | いいえ | Responses 専用の空でないリストで、ツールを直接呼び出せるか、プログラムから呼び出せるか、またはその両方を制御します。`'direct'`、`'programmatic'`、または両方の値を使います。 |
+| `outputSchema` | いいえ | ツールの実行結果に対する Responses 専用のスキーマです。Zod スキーマは `execute` の戻り値の型を制約し、実行時の結果を検証・変換します。元の JSON スキーマは通信上の契約のみを記述します。 |
+| `errorFunction` | いいえ | 内部エラーをモデルから見える結果に変換するカスタムハンドラー `(context, error, details) => result` です。`outputSchema` が設定されている場合、結果はそのスキーマを満たす必要があります。デフォルトのハンドラーは無効になるため、元のエラーが再スローされます。 |
+| `timeoutMs` | いいえ | 呼び出しごとのタイムアウトをミリ秒単位で指定します。0 より大きく、`2147483647` 以下である必要があります。 |
+| `timeoutBehavior` | いいえ | タイムアウトモードです。`error_as_result` はモデルから見える結果を返し、`raise_exception` は `ToolTimeoutError` をスローします。デフォルトは、`outputSchema` がない場合は `error_as_result`、ある場合は `raise_exception` です。 |
+| `timeoutErrorFunction` | いいえ | `error_as_result` 用のカスタムハンドラー `(context, timeoutError, details) => result` です。`outputSchema` が設定されている場合、このハンドラーは必須で、その結果はスキーマを満たす必要があります。 |
+| `customDataExtractor` | いいえ | 出力される `RunToolCallOutputItem.customData` に SDK 専用のメタデータを付加するためのコールバック `(context) => Record<string, unknown> \| null \| undefined` です。このデータはモデルに送り返されません。 |
+| `needsApproval` | いいえ | 実行前に人間の承認を必須にします。[人間の介入（HITL）](/openai-agents-js/ja/guides/human-in-the-loop)を参照してください。 |
+| `isEnabled` | いいえ | 実行ごとに条件付きでツールを公開します。真偽値または述語を受け取ります。 |
+| `inputGuardrails` | いいえ | ツールの実行前に動作するガードレールです。拒否や例外のスローができます。[ガードレール](/openai-agents-js/ja/guides/guardrails#tool-guardrails)を参照してください。 |
+| `outputGuardrails` | いいえ | ツールの実行後に動作するガードレールです。拒否や例外のスローができます。[ガードレール](/openai-agents-js/ja/guides/guardrails#tool-guardrails)を参照してください。 |
+
+#### 条件付きのツール提供
+
+リクエスト単位での機能の公開、環境ごとの利用可否、機能フラグ、実験には `isEnabled` を使います。ランナーは、現在のターンでモデルに公開するツールセットを準備する際に、述語を評価します。
+
+`isEnabled` は、ツールの引数やアクセス先のリソースに依存する認可の代わりにはなりません。述語は、モデルがそれらの引数を生成する前に実行されるためです。引数レベルおよびリソースレベルの認可は `execute` 内で実施し、必要に応じてツール入力の[ガードレール](/openai-agents-js/ja/guides/guardrails#tool-guardrails)や[人間の介入（HITL）](/openai-agents-js/ja/guides/human-in-the-loop)による承認を追加してください。MCP サーバーは、自身の保護対象操作を認可する必要があります。関数ツール、ローカル MCP ツール、ハンドオフに共通のアプリケーションポリシーを適用するパターンについては、[コンテキスト管理](/openai-agents-js/ja/guides/context#use-local-context-for-capability-visibility)を参照してください。
+
+サポート対象の Standard Schema パラメーターは、モデル向けに JSON Schema に変換され、`execute` の実行前にローカルで検証されます。ライブラリによる変換やデフォルト値を含む検証の出力型が、推論される `execute` の引数の型になります。Valibot の例と現在の制限事項については、[スキーマ検証](/openai-agents-js/ja/guides/schemas)を参照してください。
+
+#### SDK 専用のカスタムデータ
+
+ツールの実行結果とともに、レンダラー向けのヒント、内部 ID、その他の JSON 互換メタデータがアプリケーションで必要な場合は、`customDataExtractor` を使います。コールバックは、実行コンテキスト、ツール定義、モデルのツール呼び出し、解析済み入力、出力、クローンされた元の出力アイテムを受け取ります。返されたデータは `RunToolCallOutputItem.customData` と `RunState` に保存されますが、`history` とモデルへの再送からは除外されます。
 
 #### 関数ツールのタイムアウト
 
-`timeoutMs` を使って、各関数ツール呼び出しの実行時間を制限します。
+各関数ツール呼び出しの実行時間を制限するには、`timeoutMs` を使います。
 
-- `timeoutBehavior: 'error_as_result'`（デフォルト）は `Tool '<name>' timed out after <timeoutMs>ms.` をモデルに返します
-- `timeoutBehavior: 'raise_exception'` は [`ToolTimeoutError`](/openai-agents-js/openai/agents-core/classes/tooltimeouterror) を投げ、[エージェントの実行](/openai-agents-js/ja/guides/running-agents#exceptions) の例外処理として捕捉できます
-- `timeoutErrorFunction` を使うと `error_as_result` モードのタイムアウト文言をカスタマイズできます
-- タイムアウト時は `details.signal` が中断されるため、キャンセル監視している長時間実行ツールは速やかに停止できます
+- `timeoutBehavior: 'error_as_result'` は、`Tool '<name>' timed out after <timeoutMs>ms.` をモデルに返します。`outputSchema` が設定されていない場合は、これがデフォルトです。
+- `timeoutBehavior: 'raise_exception'` は [`ToolTimeoutError`](/openai-agents-js/openai/agents-core/classes/tooltimeouterror) をスローします。これは[エージェントの実行](/openai-agents-js/ja/guides/running-agents#exceptions)における例外としてキャッチできます。
+- `timeoutErrorFunction` を使うと、`error_as_result` モードでのタイムアウトのテキストをカスタマイズできます。
+- `outputSchema` が設定されている場合、デフォルトは `raise_exception` に変わります。`error_as_result` を使うには、スキーマに適合する値を返す `timeoutErrorFunction` が必要です。
+- タイムアウトは `details.signal` を中断するため、実行時間の長いツールもキャンセルを監視していれば速やかに停止できます。
 
-関数ツールを直接呼び出す場合は、通常の Agent 実行と同じタイムアウト動作を適用するため [`invokeFunctionTool`](/openai-agents-js/openai/agents/functions/invokefunctiontool) を使ってください。
+関数ツールを直接呼び出す場合は、[`invokeFunctionTool`](/openai-agents-js/openai/agents/functions/invokefunctiontool) を使うと、通常のエージェント実行と同じタイムアウト動作を適用できます。
 
-#### 非 strict JSON-schema ツール
+#### 非厳格な JSON スキーマツール
 
-モデルに無効または部分的な入力を _推測_ させたい場合は、生の JSON schema 使用時に strict モードを無効化できます:
+無効な入力や部分的な入力をモデルに _推測_ させる必要がある場合は、元の JSON スキーマを使う際に厳格モードを無効にできます。
 
 <Code
   lang="typescript"
   code={nonStrictSchemaTools}
-  title="Non-strict JSON schema tools"
+  title="非厳格な JSON スキーマツール"
 />
+
+#### ツール検索によるツールの遅延読み込み
+
+ツール検索を使うと、すべてのスキーマを最初に送信する代わりに、モデルが実行時に必要なツール定義だけを読み込めます。SDK では、この仕組みで、遅延読み込みのトップレベル関数ツール、`toolNamespace()` グループ、`deferLoading: true` を設定したリモート MCP サーバーツールを扱います。
+
+ツール検索は、Responses API でこの機能をサポートする GPT-5.4 以降のモデルリリースでのみ使ってください。
+
+<Code
+  lang="typescript"
+  code={toolSearchExample}
+  title="ツール検索によるツールの遅延読み込み"
+/>
+
+この例では、意図的に両方のスタイルを組み合わせています。
+
+- `shippingLookup` は独立した検索可能な機能なので、トップレベルのままにしています。
+- `crmTools` は、関連する CRM ツールで 1 つの上位ラベルと説明を共有するため、`toolNamespace()` を使っています。
+- 同じリクエスト内で、名前空間内のツールとトップレベルの遅延読み込みツールを組み合わせることができます。ツール検索は、`crm` などの名前空間パスと、`get_shipping_eta` などのトップレベルのパスの両方を読み込めます。
+
+ツール検索を使う場合は、次の点に注意してください。
+
+- 遅延読み込みする各関数ツールに `deferLoading: true` を設定します。
+- 複数の関連ツールで 1 つのドメインの説明を共有し、グループとして読み込む場合は、`toolNamespace({ name, description, tools })` を使います。
+- 単独の独立した機能で、ツール名自体が適切な検索対象である場合は、ツールをトップレベルのままにします。
+- 遅延読み込みの関数ツールまたはリモート MCP サーバーツールのいずれかで `deferLoading: true` を使う場合は、必ず同じ `tools` 配列に `toolSearchTool()` を追加します。
+- `modelSettings.toolChoice` は `'auto'` のままにします。SDK は、組み込みの `tool_search` ツールや遅延読み込みの関数ツールを名前で指定して強制することを拒否します。
+- デフォルトはホスト型実行です。`toolSearchTool({ execution: 'client', execute })` を設定した場合、標準の `run()` ループは、組み込みの `{ paths: string[] }` クライアントクエリ形式のみをサポートします。カスタムのクライアント側スキーマを使うには、独自の Responses ループが必要です。
+- 名前空間には即時読み込みと遅延読み込みのメンバーを混在させることができます。即時読み込みのメンバーはツール検索なしで呼び出せますが、同じ名前空間内の遅延読み込みのメンバーは必要に応じて読み込まれます。
+- ツールの検出状態は検索を実行したエージェントに属し、ハンドオフでは引き継がれません。そのエージェントの名前が実行グラフ内で一意であれば、SDK は履歴やセッションの再生を通じて、同一の論理エージェントの検出状態を保持します。所有者が不明または曖昧な場合は新たな検索が必要になるため、永続化した検出状態を再構築後も維持する必要がある場合は、エージェントに一意の名前を付けてください。
+- 遅延読み込みの関数ツールと `toolNamespace()` は Responses 専用です。Chat Completions はこれらを拒否し、AI SDK アダプターは Responses のツール遅延読み込みフローをサポートしていません。
 
 ---
 
 ### 4. Agents as tools
 
-会話を完全にハンドオフせずに、ある Agent に別の Agent を _補助_ させたい場合があります。その場合は `agent.asTool()` を使います:
+会話を完全にハンドオフせずに、あるエージェントが別のエージェントを _支援_ するようにしたい場合があります。その場合は `agent.asTool()` を使います。
+
+`agent.asTool()` と `handoff()` のどちらを使うかまだ検討している場合は、[エージェント](/openai-agents-js/ja/guides/agents#composition-patterns)と[エージェントオーケストレーション](/openai-agents-js/ja/guides/multi-agent)でパターンを比較してください。
 
 <Code lang="typescript" code={agentsAsToolsExample} title="Agents as tools" />
 
-内部的に SDK は次を行います:
+内部では、SDK が次の処理を行います。
 
-- 単一の `input` パラメーターを持つ関数ツールを作成
-- ツール呼び出し時にその入力でサブ Agent を実行
-- 最後のメッセージ、または `customOutputExtractor` で抽出した出力を返却
+- 単一の `input` パラメーターを持つ関数ツールを作成します。
+- ツールが呼び出されたときに、その入力でサブエージェントを実行します。
+- 最後のメッセージ、または `customOutputExtractor` で抽出した出力を返します。
 
-Agent をツールとして実行する際、Agents SDK はデフォルト設定で runner を作成し、関数実行内でその runner により Agent を実行します。`runConfig` や `runOptions` のプロパティを指定したい場合は、`asTool()` メソッドに渡して runner の動作をカスタマイズできます。
+エージェントをツールとして実行する場合、Agents SDK は `Runner` を作成し、そのランナーを使って関数ツール呼び出し内でエージェントを実行します。ネストしたランナーを設定するには `runConfig` を、ネストした実行を設定するには `runOptions` を渡してください。
 
-`asTool()` オプション経由で Agent ツールに `needsApproval` と `isEnabled` を設定することもでき、Human in the loop (人間の介入) フローや条件付きツール公開と統合できます。
+`asTool()` オプションを通じてエージェントツールに `needsApproval` と `isEnabled` を設定し、人間の介入フローや条件付きのツール提供と連携させることもできます。
 
-`customOutputExtractor` 内では `result.agentToolInvocation` を使って現在の `Agent.asTool()` 呼び出しを確認できます。このコールバックでは結果は常に `Agent.asTool()` 由来のため、`agentToolInvocation` は常に定義され、`toolName`、`toolCallId`、`toolArguments` を公開します。通常のアプリコンテキストと `toolInput` には `result.runContext` を使います。このメタデータは現在のネスト呼び出しにスコープされ、`RunState` には serialize されません。
+`customOutputExtractor` 内では、`result.agentToolInvocation` を使って現在の `Agent.asTool()` 呼び出しを調べられます。このコールバックでは、実行結果は常に `Agent.asTool()` から渡されるため、`agentToolInvocation` は常に定義されており、`toolName`、`toolCallId`、`toolArguments` を公開します。アプリケーションコンテキストには `result.runContext.context` を使ってください。デフォルトの単一 `input` スキーマでは、`result.runContext.toolInput` は未定義です。代わりに `result.agentToolInvocation.toolArguments` を使って呼び出し引数を読み取ってください。カスタムの `parameters` または `inputBuilder` を設定すると、`result.runContext.toolInput` に取得された構造化引数が含まれます。`agentToolInvocation` メタデータのスコープは現在のネストした呼び出しに限定され、`RunState` にはシリアライズされません。
 
 <Code
   lang="typescript"
   code={agentToolRunContextExample}
-  title="Read agent tool invocation metadata"
+  title="エージェントツールの呼び出しメタデータの参照"
 />
 
-`agent.asTool()` の高度な構造化入力オプション:
+`agent.asTool()` の高度な構造化入力オプション：
 
-- `inputBuilder`: 構造化ツール引数をネスト Agent 入力 payload にマップ
-- `includeInputSchema`: schema 認識動作を強化するため、ネスト実行に入力 JSON schema を含める
-- `resumeState`: ネストされた serialize 済み `RunState` を再開する際のコンテキスト統合戦略を制御します。`'merge'`（デフォルト）はライブの承認 / コンテキスト状態を serialize 状態へマージ、`'replace'` は代わりに現在の実行コンテキストを使用、`'preferSerialized'` は serialize されたコンテキストを変更せず再開
+- `parameters`：デフォルトの `{ input: string }` 形式を、Zod スキーマ、サポート対象の Standard Schema 値、または元の JSON Schema に置き換えます。
+- `inputBuilder`：構造化されたツール引数を、ネストしたエージェントの入力ペイロードにマッピングします。
+- `includeInputSchema`：ネストした実行に入力 JSON スキーマを含め、スキーマを考慮した動作を強化します。
+- `resumeState`：ネストしたシリアライズ済み `RunState` を再開するときのコンテキスト調整戦略を制御します。`'merge'`（デフォルト）は現在の承認状態とコンテキストの状態をシリアライズ済みの状態にマージし、`'replace'` は代わりに現在の実行コンテキストを使い、`'preferSerialized'` はシリアライズ済みコンテキストを変更せずに再開します。
 
-#### Agent ツールからのストリーミングイベント
+#### エージェントツールからのイベントのストリーミング
 
-Agent ツールは、ネスト実行のすべてのイベントをアプリへストリーミングできます。ツール構築方法に合うフックスタイルを選んでください:
+エージェントツールは、ネストした実行のすべてのイベントをアプリケーションにストリーミングできます。ツールの構築方法に合ったフックのスタイルを選んでください。
 
 <Code
   lang="typescript"
   code={agentsAsToolsStreamingExample}
-  title="Streaming agent tools"
+  title="エージェントツールのストリーミング"
 />
 
-- イベント種別は `RunStreamEvent['type']` に一致します: `raw_model_stream_event`、`run_item_stream_event`、`agent_updated_stream_event`
-- `onStream` は最もシンプルな「全件キャッチ」で、ツールをインライン宣言する場合（`tools: [agent.asTool({ onStream })]`）に適しています。イベントごとの振り分けが不要ならこれを使ってください
-- `on(eventName, handler)` は選択的（または `'*'`）に購読でき、より細かい処理や作成後のリスナー追加が必要な場合に適しています
-- `onStream` またはいずれかの `on(...)` ハンドラーを指定すると、agent-as-tool は自動的にストリーミングモードで実行されます。指定がない場合は非ストリーミング経路のままです
-- ハンドラーは並列に呼び出されるため、遅い `onStream` コールバックが `on(...)` ハンドラーをブロックすることはありません（逆も同様）
-- `toolCallId` は、ツールがモデルのツール呼び出し経由で実行された場合に提供されます。直接 `invoke()` 呼び出しや provider 依存の挙動では省略される場合があります
+- イベントの型は `RunStreamEvent['type']` と一致し、`raw_model_stream_event`、`run_item_stream_event`、`agent_updated_stream_event` です。
+- `onStream` は最もシンプルに「すべてを受け取る」方法で、ツールをインラインで宣言する場合（`tools: [agent.asTool({ onStream })]`）に適しています。イベントごとの振り分けが不要な場合に使ってください。
+- `on(eventName, handler)` は選択的に（または `'*'` ですべてを）購読でき、より細かな処理が必要な場合や、作成後にリスナーを追加する場合に最適です。
+- `onStream` またはいずれかの `on(...)` ハンドラーを指定すると、ツールとしてのエージェントは自動的にストリーミングモードで実行されます。どちらも指定しない場合は、非ストリーミングで実行されます。
+- ハンドラーは並列に呼び出されるため、遅い `onStream` コールバックが `on(...)` ハンドラーをブロックすることはありません。その逆も同様です。
+- `toolCallId` は、モデルのツール呼び出しを通じてツールが呼び出された場合に提供されます。直接の `invoke()` 呼び出しやプロバイダー固有の挙動により、省略される場合があります。
 
 ---
 
 ### 5. MCP サーバー
 
-[Model Context Protocol (MCP)](https://modelcontextprotocol.io/) サーバー経由でツールを公開し、Agent に接続できます。
-たとえば、`MCPServerStdio` を使って stdio MCP サーバーを起動・接続できます:
+[Model Context Protocol (MCP)](https://modelcontextprotocol.io/) サーバー経由でツールを公開し、エージェントに接続できます。たとえば、`MCPServerStdio` を使うと、stdio MCP サーバーを起動して接続できます。
 
-<Code lang="typescript" code={mcpLocalServer} title="Local MCP server" />
+<Code lang="typescript" code={mcpLocalServer} title="ローカル MCP サーバー" />
 
-完全な例は [`filesystem-example.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/mcp/filesystem-example.ts) を参照してください。MCP サーバーツール統合の包括的ガイドを探している場合は、詳細を [MCP 連携](/openai-agents-js/ja/guides/mcp) で確認してください。
-複数サーバー管理（または部分的障害）では、`connectMcpServers` と [MCP 連携](/openai-agents-js/ja/guides/mcp#managing-mcp-server-lifecycle) のライフサイクルガイダンスを利用してください。
+完全なコード例については、[`filesystem-example.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/mcp/filesystem-example.ts) を参照してください。また、MCP サーバーツール連携の包括的なガイドをお探しの場合は、[MCP 連携](/openai-agents-js/ja/guides/mcp)を参照してください。複数のサーバー（または一部の障害）を管理する場合は、`connectMcpServers` と、[MCP 連携](/openai-agents-js/ja/guides/mcp#managing-mcp-server-lifecycle)にあるライフサイクルのガイダンスを活用してください。
 
 ---
 
-### 6. 実験的: Codex ツール
+### 6. 実験的機能：Codex ツール
 
-`@openai/agents-extensions/experimental/codex` は `codexTool()` を提供します。これは、モデルのツール呼び出しを Codex SDK にルーティングする関数ツールで、Agent がワークスペーススコープのタスク（shell、ファイル編集、MCP ツール）を自律的に実行できるようにします。この機能は実験的であり、変更される可能性があります。
+`@openai/agents-extensions/experimental/codex` は、モデルのツール呼び出しを Codex SDK にルーティングする関数ツール `codexTool()` を提供します。これにより、エージェントはワークスペースをスコープとするタスク（シェル、ファイル編集、MCP ツール）を自律的に実行できます。このインターフェースは実験的なものであり、変更される可能性があります。
 
-まず依存関係をインストールします:
+まず依存関係をインストールします。
 
 ```bash
 npm install @openai/agents-extensions @openai/codex-sdk
 ```
 
-クイックスタート:
+クイックスタート：
 
-<Code
-  lang="typescript"
-  code={codexToolExample}
-  title="Experimental Codex tool"
-/>
+<Code lang="typescript" code={codexToolExample} title="実験的な Codex ツール" />
 
-知っておくべき点:
+確認しておくべき点：
 
-- 認証: `CODEX_API_KEY`（推奨）または `OPENAI_API_KEY` を指定するか、`codexOptions.apiKey` を渡します
-- 入力: strict schema。`inputs` には少なくとも 1 つの `{ type: 'text', text }` または `{ type: 'local_image', path }` が必要です
-- 安全性: `sandboxMode` と `workingDirectory` を組み合わせてください。ディレクトリが Git リポジトリでない場合は `skipGitRepoCheck` を設定します
-- スレッド: `useRunContextThreadId: true` は最新 thread id を `runContext.context` に読み書きし、アプリ状態でターンをまたいだ再利用に有用です
-- Thread ID の優先順位: ツール呼び出しの `threadId`（schema に含まれる場合）が最優先、次に run-context の thread id、最後に `codexTool({ threadId })`
-- Run context キー: `name: 'codex'` ではデフォルトで `codexThreadId`、`name: 'engineer'` のような名前では `codexThreadId_<suffix>`（正規化後は `codex_engineer`）
-- 可変コンテキスト要件: `useRunContextThreadId` 有効時は、`run(..., { context })` に可変オブジェクトまたは `Map` を渡してください
-- 命名: ツール名は `codex` 名前空間に正規化されます（`engineer` は `codex_engineer`）。また、1 つの Agent 内で重複する Codex ツール名は拒否されます
-- ストリーミング: `onStream` は Codex イベント（reasoning、コマンド実行、MCP ツール呼び出し、ファイル変更、Web 検索）を反映するため、進捗のログ / トレースが可能です
-- 出力: ツール結果には `response`、`usage`、`threadId` が含まれ、Codex のトークン使用量は `RunContext` に記録されます
-- 構造: `outputSchema` は descriptor、JSON schema オブジェクト、または Zod オブジェクトを指定できます。JSON オブジェクト schema では `additionalProperties` は `false` である必要があります
+- 認証：`CODEX_API_KEY`（推奨）または `OPENAI_API_KEY` を指定するか、`codexOptions.apiKey` を渡します。
+- 入力：厳格なスキーマを使用します。`inputs` には、少なくとも 1 つの `{ type: 'text', text }` または `{ type: 'local_image', path }` を含める必要があります。
+- 安全性：`sandboxMode` と `workingDirectory` を組み合わせます。ディレクトリが Git リポジトリでない場合は、`skipGitRepoCheck` を設定します。
+- スレッド管理：`useRunContextThreadId: true` は、最新のスレッド ID を `runContext.context` で読み取り・保存します。これは、アプリケーションの状態でターンをまたいで再利用するのに便利です。
+- スレッド ID の優先順位：ツール呼び出しの `threadId`（スキーマに含まれている場合）が最優先で、次に実行コンテキストのスレッド ID、最後に `codexTool({ threadId })` が使われます。
+- 実行コンテキストのキー：デフォルトは、`name: 'codex'` の場合は `codexThreadId`、`name: 'engineer'` のような名前（正規化後は `codex_engineer`）の場合は `codexThreadId_<suffix>` です。
+- 変更可能なコンテキストの要件：`useRunContextThreadId` を有効にする場合は、`run(..., { context })` に変更可能なオブジェクトまたは `Map` を渡してください。
+- 命名：ツール名は `codex` 名前空間に正規化されます（`engineer` は `codex_engineer` になります）。エージェント内で Codex ツール名が重複すると拒否されます。
+- ストリーミング：`onStream` は Codex のイベント（推論、コマンド実行、MCP ツール呼び出し、ファイル変更、Web 検索）を反映するため、進行状況をログやトレースに記録できます。
+- 出力：ツールの実行結果には `response`、`usage`、`threadId` が含まれ、Codex のトークン使用量は `RunContext` に記録されます。
+- 構造：`outputSchema` には、記述子、JSON スキーマオブジェクト、Zod オブジェクトを指定できます。JSON オブジェクトスキーマでは、`additionalProperties` を `false` にする必要があります。
 
-Run-context の thread 再利用例:
+実行コンテキストでのスレッド再利用の例：
 
 <Code
   lang="typescript"
   code={codexRunContextThreadExample}
-  title="Codex run-context thread reuse"
+  title="Codex の実行コンテキストでのスレッド再利用"
 />
+
+---
+
+## プログラムによるツール呼び出し
+
+プログラムによるツール呼び出しでは、対応する Responses モデルが、ホスト型実行環境内で複数のツール呼び出しを連携させる JavaScript を生成できます。クライアント側が管理するツールは引き続きアプリケーションが実行するため、既存の検証、権限、承認、ガードレール、副作用はそのまま適用されます。
+
+<Code
+  lang="typescript"
+  code={programmaticToolCallingExample}
+  title="プログラムによるツール呼び出し"
+/>
+
+設定は 2 つの手順で行います。
+
+1. エージェントに `programmaticToolCallingTool()` を追加します。
+2. 生成されたプログラムが呼び出す可能性のある各ツールに `allowedCallers` を設定します。
+
+| `allowedCallers` | 動作 |
+| --- | --- |
+| 省略または `['direct']` | モデルがツールを直接呼び出せます。 |
+| `['programmatic']` | 生成されたプログラムだけがツールを呼び出せます。 |
+| `['direct', 'programmatic']` | モデルと生成されたプログラムのどちらもツールを呼び出せます。 |
+
+SDK は、`tool()`、ローカルまたはホスト型の `shellTool()`、`applyPatchTool()`、`hostedMcpTool()`、`codeInterpreterTool()` で作成したツールに対する、プログラムからの呼び出しをサポートしています。
+
+SDK はリクエストを送信する前に設定を検証します。プログラムからのみ呼び出せるツールには `programmaticToolCallingTool()` が必要です。また、このヘルパーには少なくとも 1 つの対象ツールが必要です。ただし、対象ツールを提供できるツール検索または保存済みプロンプトがリクエストに含まれる場合は除きます。
+
+関数ツールが構造化データを返す必要がある場合は、`outputSchema` を使います。Zod スキーマは `execute` の戻り値の型を制約し、実行時の結果を検証・変換します。元の JSON スキーマは通信上の契約を記述しますが、SDK 側での結果の検証は追加しません。Zod での検証に失敗した結果は `InvalidToolOutputError` を発生させます。
+
+Structured outputs は、失敗時の処理も変更します。
+
+- デフォルトの `errorFunction` は無効になるため、実行エラーは再スローされます。カスタムハンドラーは `outputSchema` に適合する値を返す必要があります。
+- デフォルトのタイムアウト動作は `'raise_exception'` になります。
+- `'error_as_result'` を使うには、戻り値が `outputSchema` を満たす `timeoutErrorFunction` を指定してください。
+- 出力ガードレールによって置き換えられた値も、`outputSchema` を満たす必要があります。
+
+プログラムによるツール呼び出しは Responses 専用です。Chat Completions、音声エージェント、AI SDK モデルアダプターはこれらのオプションを拒否します。対象ツールが遅延読み込みの場合、後で生成されるプログラムが呼び出せるようにするには、事前にツール検索で読み込む必要があります。
+
+完全なコード例については、[`examples/tools/programmatic-tool-calling.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/tools/programmatic-tool-calling.ts) を参照してください。
 
 ---
 
 ## ツール戦略とベストプラクティス
 
-### ツール使用挙動
+### ツール使用時の動作
 
-モデルがいつどのようにツールを使うかを制御するには、[エージェント](/openai-agents-js/ja/guides/agents#forcing-tool-use) を参照してください（`modelSettings.toolChoice`、`toolUseBehavior` など）。
+モデルがいつ、どのようにツールを使わなければならないかを制御する方法（`modelSettings.toolChoice`、`toolUseBehavior` など）については、[エージェント](/openai-agents-js/ja/guides/agents#forcing-tool-use)を参照してください。
 
 ---
 
 ### ベストプラクティス
 
-- **短く明確な説明** – ツールが _何をするか_ と _いつ使うべきか_ を説明する
-- **入力検証** – 可能な限り Zod schema を使って strict な JSON 検証を行う
-- **エラーハンドラーで副作用を避ける** – `errorFunction` は throw ではなく有用な文字列を返す
-- **ツールごとに単一責務** – 小さく組み合わせ可能なツールはモデルの推論品質を高める
+- **短く明確な説明** – ツールが _何をするのか_ 、 _いつ使うべきか_ を説明します。
+- **入力の検証** – 可能な限り、Zod またはサポート対象の Standard Schema 値を使って、厳格な JSON 検証を行います。
+- **エラーハンドラーでの副作用の回避** – `errorFunction` は例外をスローせず、役立つ文字列を返すようにします。
+- **ツールごとに 1 つの責務** – 小さく組み合わせ可能なツールは、モデルの推論の改善につながります。
 
 ---
 
-## 次のステップ
+## 関連ガイド
 
-- [エージェント](/openai-agents-js/ja/guides/agents#forcing-tool-use) でツール使用の強制について学ぶ
-- ツール入出力を検証するため [ガードレール](/openai-agents-js/ja/guides/guardrails) を追加する
-- [`tool()`](/openai-agents-js/openai/agents/functions/tool) と各種 Hosted tool type の TypeDoc リファレンスを確認する
+- [エージェント](/openai-agents-js/ja/guides/agents)：ツールを持つエージェントの定義と `toolUseBehavior` の制御
+- [エージェントオーケストレーション](/openai-agents-js/ja/guides/multi-agent)：agents as tools とハンドオフの使い分け
+- [エージェントの実行](/openai-agents-js/ja/guides/running-agents)：実行フロー、ストリーミング、会話の状態
+- [モデル](/openai-agents-js/ja/guides/models)：OpenAI がホストするモデルの設定と Responses のトランスポートの選択肢
+- [ガードレール](/openai-agents-js/ja/guides/guardrails)：ツールの入力または出力の検証
+- [`tool()`](/openai-agents-js/openai/agents/functions/tool) と各種組み込みツール（Hosted）の型について、TypeDoc リファレンスで詳しく確認できます。

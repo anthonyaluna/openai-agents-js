@@ -1,11 +1,17 @@
 import type { InputGuardrail, OutputGuardrail } from './guardrail';
 import { AgentHooks } from './lifecycle';
-import { getAllMcpTools, type MCPServer } from './mcp';
+import {
+  getAllMcpTools,
+  applyMcpToolApprovalPolicy,
+  type MCPServer,
+  type MCPToolApprovalPolicy,
+  type MCPToolErrorFunction,
+} from './mcp';
 import type { Model, ModelSettings, Prompt } from './model';
 import {
   getDefaultModelSettings,
-  gpt5ReasoningSettingsRequired,
-  isGpt5Default,
+  isGpt5OrNewerReasoningModel,
+  isGpt5OrNewerDefault,
 } from './defaultModel';
 import { RunContext } from './runContext';
 import {
@@ -23,6 +29,7 @@ import type {
   AgentInputItem,
   ResolvedAgentOutput,
   JsonSchemaDefinition,
+  JsonObjectSchema,
   HandoffsOutput,
   Expand,
 } from './types';
@@ -30,6 +37,8 @@ import type { RunResult, StreamedRunResult } from './result';
 import { getHandoff, type Handoff } from './handoff';
 import { StreamRunOptions, RunConfig, Runner } from './run';
 import { RunState } from './runState';
+import { getPublicAgent } from './agentToolConfiguration';
+import { selectModel } from './runner/modelSettings';
 import { toFunctionToolName } from './utils/tools';
 import { getOutputText } from './utils/messages';
 import { isZodObject } from './utils/typeGuards';
@@ -47,18 +56,43 @@ import {
   type StructuredToolInputBuilder,
 } from './agentToolInput';
 import {
+  getToolCallParentSpanFromDetails,
   getAgentToolParentRunConfigFromDetails,
   getInheritedAgentToolRunConfig,
   mergeAgentToolRunConfig,
 } from './agentToolRunConfig';
-import type { ZodObjectLike } from './utils/zodCompat';
+import type { StandardSchemaWithJSON } from './utils/standardSchema';
+import {
+  assertStandardSchemaObjectRoot,
+  hasStandardSchemaMarker,
+  isStandardSchemaWithJSON,
+  standardSchemaToJsonSchema,
+  validateStandardSchema,
+  unsupportedStandardSchemaError,
+} from './utils/standardSchema';
+import { prepareOpenAIStrictToolSchema } from './utils/strictToolSchema';
 import { saveAgentToolRunResult } from './agentToolRunResults';
-import { registerAgentToolSourceAgent } from './agentToolSourceRegistry';
+import {
+  getPreparedAgentToolState,
+  registerAgentToolSourceAgent,
+} from './agentToolSourceRegistry';
 import type { AgentToolInvocation } from './agentToolInvocation';
+import {
+  getToolUsageRecorder,
+  setRunnerParentUsageRecorder,
+} from './runner/usageTracking';
+import { setRunnerInvocationSpanParent } from './runner/invocationContext';
+import {
+  createAgentToolStreamBuffer,
+  drainAgentToolStream,
+  setAgentToolStreamBuffer,
+} from './runner/agentToolStream';
+import type { Span } from './tracing';
+import { hasDefinitelyDifferentOutputTypes } from './agentOutputTypeWarning';
+import type { ZodObjectLike } from './utils/zodCompat';
 
 type CompletedRunResult<TContext, TAgent extends Agent<TContext, any>> = (
-  | RunResult<TContext, TAgent>
-  | StreamedRunResult<TContext, TAgent>
+  RunResult<TContext, TAgent> | StreamedRunResult<TContext, TAgent>
 ) & {
   finalOutput: ResolvedAgentOutput<TAgent['outputType']>;
 };
@@ -96,7 +130,7 @@ type AgentToolEventHandler<TAgent extends Agent<any, any>> = (
 ) => void | Promise<void>;
 type AgentToolInputBuilder<TParameters extends AgentToolInputParameters> =
   StructuredToolInputBuilder<ToolExecuteArgument<TParameters>>;
-type AgentToolOptions<
+export type AgentToolOptions<
   TContext,
   TAgent extends Agent<TContext, any>,
   TParameters extends AgentToolInputParameters,
@@ -110,8 +144,12 @@ type AgentToolOptions<
    */
   toolDescription?: string;
   /**
-   * A function that extracts the output text from the agent. If not provided, the last message
-   * from the agent will be used.
+   * A function that extracts the output text from the agent. By default, runs with output
+   * guardrail results or a handled error use the final output, including an empty string.
+   * Other runs prefer text from the latest model response, falling back to the final output.
+   *
+   * When a nested run pauses for approval, the parent receives the interruptions.
+   * The extractor runs after the nested run completes.
    */
   customOutputExtractor?: (
     output: CompletedAgentToolInvocationRunResult<TContext, TAgent>,
@@ -136,6 +174,8 @@ type AgentToolOptions<
   includeInputSchema?: boolean;
   /**
    * Run configuration for initializing the internal agent runner.
+   * When the child uses an explicit Model object, parent transport overrides
+   * in providerData are not inherited. Supply child transport overrides here.
    */
   runConfig?: Partial<RunConfig>;
   /**
@@ -159,22 +199,31 @@ type AgentToolOptions<
    * Optional hook to receive streamed events from the nested agent run.
    */
   onStream?: (event: AgentToolStreamEvent<TAgent>) => void | Promise<void>;
+  /**
+   * Maximum events waiting for onStream or on(...) handlers, excluding the event
+   * currently being handled. Defaults to 1024; null permits an unlimited backlog.
+   * Must be a positive safe integer when set. Overflow aborts the nested run and
+   * fails the tool through its normal error handling. Already started handler
+   * promises cannot be cancelled. This bounds event count, not event sizes or
+   * total memory, and has no effect without streaming handlers.
+   */
+  onStreamMaxPendingEvents?: number | null;
 };
-type AgentToolOptionsWithDefault<
+export type AgentToolOptionsWithDefault<
   TContext,
   TAgent extends Agent<TContext, any>,
 > = Omit<
   AgentToolOptions<TContext, TAgent, typeof AgentAsToolInputSchema>,
   'parameters'
 > & { parameters?: undefined };
-type AgentToolOptionsWithParameters<
+export type AgentToolOptionsWithParameters<
   TContext,
   TAgent extends Agent<TContext, any>,
   TParameters extends AgentToolInputParameters,
 > = AgentToolOptions<TContext, TAgent, TParameters> & {
   parameters: TParameters;
 };
-type AgentTool<
+export type AgentTool<
   TContext,
   TAgent extends Agent<TContext, any>,
   TParameters extends AgentToolInputParameters,
@@ -233,6 +282,7 @@ export type ToolsToFinalOutputResult =
 export type AgentOutputType<HandoffOutputType = UnknownContext> =
   | TextOutput
   | ZodObjectLike
+  | StandardSchemaWithJSON<any, any>
   | JsonSchemaDefinition
   | HandoffsOutput<HandoffOutputType>;
 
@@ -318,10 +368,8 @@ export interface AgentConfiguration<
   handoffOutputTypeWarningEnabled?: boolean;
 
   /**
-   * The model implementation to use when invoking the LLM.
-   *
-   * By default, if not set, the agent will use the default model returned by
-   * getDefaultModel (currently "gpt-4.1").
+   * The model name or `Model` instance for this agent. If omitted, the runner falls back
+   * to `RunConfig.model`. If both are unset, the runner passes an empty name to the provider.
    */
   model: string | Model;
 
@@ -347,10 +395,57 @@ export interface AgentConfiguration<
    */
   mcpServers: MCPServer[];
 
+  /** Configuration for MCP servers used by this agent. */
+  mcpConfig: {
+    /**
+     * Ask for approval before running local MCP tools. Set this to true for
+     * every call, or return true from a callback to ask for a specific call.
+     * Defaults to false. Direct server.callTool() calls bypass the runner.
+     *
+     * The built-in transports check the listed tool definition before sending
+     * a call. If it changes, start a new run with the updated tools. A custom
+     * server must check its own listing before sending the call.
+     *
+     * Upgrade every worker before enabling this policy. Save the pending run
+     * with state.toString() or JSON.stringify(state). Restore it with the same
+     * policy, server connections and accounts. Then approve one call at a time
+     * and pass that state directly to the runner. Restoring a saved run keeps
+     * rejections but requires fresh approval for pending local MCP calls.
+     * A parent rejection stops the matching call under every nested resume
+     * strategy. Use the default merge strategy to pass approvals to a child
+     * with its own context.
+     *
+     * @example
+     * ```ts
+     * mcpConfig: {
+     *   includeServerInToolNames: true,
+     *   toolNeedsApproval: (_, tool) =>
+     *     tool.server !== booking || tool.name !== 'list_open_dates',
+     * }
+     * ```
+     */
+    toolNeedsApproval?: MCPToolApprovalPolicy;
+    /**
+     * Try to convert MCP tool schemas to strict JSON schema.
+     */
+    convertSchemasToStrict?: boolean;
+    /**
+     * Optional function to convert MCP tool failures into model-visible messages.
+     * Set to null to rethrow errors instead of converting them.
+     * Server-level errorFunction values take precedence.
+     */
+    errorFunction?: MCPToolErrorFunction | null;
+    /**
+     * Prefix local MCP tool names with their server name before exposing them to the model.
+     * The SDK still invokes the original MCP tool name on the original server.
+     */
+    includeServerInToolNames?: boolean;
+  };
+
   /**
    * A list of checks that run in parallel to the agent by default; set `runInParallel` to false to
-   * block LLM/tool calls until the guardrail completes. Runs only if the agent is the first agent
-   * in the chain.
+   * block model calls until the guardrail completes. Checks initial and staged input.
+   * With runHandoffInputGuardrails, also checks filtered input on entry after a handoff.
    */
   inputGuardrails: InputGuardrail[];
 
@@ -398,6 +493,18 @@ export type AgentOptions<
     Partial<AgentConfiguration<TContext, TOutput>>
 >;
 
+function getInitialModelSettingsForAgentModel(
+  model: string | Model | undefined,
+): ModelSettings {
+  if (model === undefined || model === Agent.DEFAULT_MODEL_PLACEHOLDER) {
+    return getDefaultModelSettings();
+  }
+  if (typeof model === 'string' && model !== Agent.DEFAULT_MODEL_PLACEHOLDER) {
+    return getDefaultModelSettings(model);
+  }
+  return {};
+}
+
 /**
  * An agent is an AI model configured with instructions, tools, guardrails, handoffs and more.
  *
@@ -414,8 +521,7 @@ type ExtractHandoffOutput<T> = T extends Handoff<any, infer O> ? O : never;
 export type HandoffsOutputUnion<
   Handoffs extends readonly (Agent<any, any> | Handoff<any, any>)[],
 > =
-  | ExtractAgentOutput<Handoffs[number]>
-  | ExtractHandoffOutput<Handoffs[number]>;
+  ExtractAgentOutput<Handoffs[number]> | ExtractHandoffOutput<Handoffs[number]>;
 
 /**
  * Helper type for config with handoffs
@@ -488,12 +594,14 @@ export class Agent<
   modelSettings: ModelSettings;
   tools: Tool<TContext>[];
   mcpServers: MCPServer[];
+  mcpConfig: AgentConfiguration<TContext, TOutput>['mcpConfig'];
   inputGuardrails: InputGuardrail[];
   outputGuardrails: OutputGuardrail<AgentOutputType, TContext>[];
   outputType: TOutput = 'text' as TOutput;
   toolUseBehavior: ToolUseBehavior;
   resetToolChoice: boolean;
   private readonly _toolsExplicitlyConfigured: boolean;
+  private readonly _modelSettingsExplicitlyConfigured: boolean;
 
   constructor(config: AgentOptions<TContext, TOutput>) {
     super();
@@ -506,32 +614,54 @@ export class Agent<
     this.handoffDescription = config.handoffDescription ?? '';
     this.handoffs = config.handoffs ?? [];
     this.model = config.model ?? '';
-    this.modelSettings = config.modelSettings ?? getDefaultModelSettings();
+    this._modelSettingsExplicitlyConfigured =
+      config.modelSettings !== undefined;
+    this.modelSettings =
+      config.modelSettings ??
+      getInitialModelSettingsForAgentModel(config.model);
     this.tools = config.tools ?? [];
     this._toolsExplicitlyConfigured = config.tools !== undefined;
     this.mcpServers = config.mcpServers ?? [];
+    this.mcpConfig = config.mcpConfig ?? {};
     this.inputGuardrails = config.inputGuardrails ?? [];
     this.outputGuardrails = config.outputGuardrails ?? [];
     if (config.outputType) {
+      if (
+        !isZodObject(config.outputType) &&
+        hasStandardSchemaMarker(config.outputType) &&
+        !isStandardSchemaWithJSON(config.outputType)
+      ) {
+        throw unsupportedStandardSchemaError();
+      }
+      if (
+        !isZodObject(config.outputType) &&
+        isStandardSchemaWithJSON(config.outputType)
+      ) {
+        const inputSchema = standardSchemaToJsonSchema(
+          config.outputType,
+          'input',
+        );
+        assertStandardSchemaObjectRoot(inputSchema, 'Agent output');
+        prepareOpenAIStrictToolSchema(inputSchema as JsonObjectSchema<any>);
+      }
       this.outputType = config.outputType;
     }
     this.toolUseBehavior = config.toolUseBehavior ?? 'run_llm_again';
     this.resetToolChoice = config.resetToolChoice ?? true;
 
     if (
-      // The user sets a non-default model
+      // The user sets a non-default model.
       config.model !== undefined &&
-      // The default model is gpt-5
-      isGpt5Default() &&
-      // However, the specified model is not a gpt-5 model
+      config.model !== Agent.DEFAULT_MODEL_PLACEHOLDER &&
+      // The default model uses GPT-5-and-newer settings.
+      isGpt5OrNewerDefault() &&
+      // The specified model is outside that settings family.
       (typeof config.model !== 'string' ||
-        !gpt5ReasoningSettingsRequired(config.model)) &&
-      // The model settings are not customized for the specified model
+        !isGpt5OrNewerReasoningModel(config.model)) &&
+      // The model settings are not customized for the specified model.
       config.modelSettings === undefined
     ) {
-      // In this scenario, we should use a generic model settings
-      // because non-gpt-5 models are not compatible with the default gpt-5 model settings.
-      // This is a best-effort attempt to make the agent work with non-gpt-5 models.
+      // Avoid applying reasoning-family defaults to an unrelated model.
       this.modelSettings = {};
     }
 
@@ -541,21 +671,38 @@ export class Agent<
       config.handoffOutputTypeWarningEnabled
     ) {
       if (this.handoffs && this.outputType) {
-        const outputTypes = new Set<string>([JSON.stringify(this.outputType)]);
+        const outputTypes: unknown[] = [this.outputType];
         for (const h of this.handoffs) {
           if ('outputType' in h && h.outputType) {
-            outputTypes.add(JSON.stringify(h.outputType));
+            outputTypes.push(h.outputType);
           } else if ('agent' in h && h.agent.outputType) {
-            outputTypes.add(JSON.stringify(h.agent.outputType));
+            outputTypes.push(h.agent.outputType);
           }
         }
-        if (outputTypes.size > 1) {
-          logger.warn(
-            `[Agent] Warning: Handoff agents have different output types: ${Array.from(outputTypes).join(', ')}. You can make it type-safe by using Agent.create({ ... }) method instead.`,
+
+        if (logger.dontLogModelData) {
+          if (hasDefinitelyDifferentOutputTypes(outputTypes)) {
+            logger.warn(
+              '[Agent] Warning: Handoff agents have different output types. Output type details are redacted. You can make it type-safe by using Agent.create({ ... }) method instead.',
+            );
+          }
+        } else {
+          const serializedOutputTypes = outputTypes.map((type) =>
+            JSON.stringify(type),
           );
+          if (new Set<string>(serializedOutputTypes).size > 1) {
+            logger.warn(
+              `[Agent] Warning: Handoff agents have different output types: ${serializedOutputTypes.join(', ')}. You can make it type-safe by using Agent.create({ ... }) method instead.`,
+            );
+          }
         }
       }
     }
+  }
+
+  /** @internal */
+  hasExplicitModelSettings(): boolean {
+    return this._modelSettingsExplicitlyConfigured;
   }
 
   /**
@@ -566,8 +713,10 @@ export class Agent<
       return 'text';
     } else if (isZodObject(this.outputType)) {
       return 'ZodOutput';
+    } else if (isStandardSchemaWithJSON(this.outputType)) {
+      return 'StandardSchemaOutput';
     } else if (typeof this.outputType === 'object') {
-      return this.outputType.name;
+      return (this.outputType as JsonSchemaDefinition).name;
     }
 
     throw new Error(`Unknown output type: ${this.outputType}`);
@@ -580,16 +729,57 @@ export class Agent<
    * const newAgent = agent.clone({ instructions: 'New instructions' })
    * ```
    *
+   * This method never copies a list property such as `tools`, `handoffs`, `mcpServers`,
+   * `inputGuardrails`, or `outputGuardrails`. It merges `config` over this agent's current
+   * property values and constructs a new agent from the result, so each list is whatever that
+   * merged configuration holds. Two consequences follow:
+   *
+   * - A property `config` leaves out arrives as the original agent's own array, which both agents
+   *   then share, entries included.
+   * - A property `config` includes is taken exactly as given, so it shares an array or an entry
+   *   with the original agent only where you reused one. Including the property with the value
+   *   `undefined` still counts as including it, and the new agent starts that list empty instead
+   *   of inheriting it.
+   *
+   * Because two agents can hold one array, mutating it through either one also changes the other.
+   * After `const clonedAgent = agent.clone({ name: 'Clone' })`, calling
+   * `clonedAgent.tools.push(extraTool)` adds that tool to `agent` as well. To give the clone a
+   * list that no other agent holds, pass a new array:
+   *
+   * ```
+   * const newAgent = agent.clone({ tools: [...agent.tools, extraTool] })
+   * ```
+   *
+   * The entries copied into that new array, such as tool and handoff objects, remain the same
+   * objects the original agent holds.
+   *
    * @param config - A partial configuration to change.
    * @returns A new agent with the given changes.
    */
   clone(
     config: Partial<AgentConfiguration<TContext, TOutput>>,
   ): Agent<TContext, TOutput> {
-    return new Agent({
+    const modelSettings =
+      'modelSettings' in config
+        ? config.modelSettings
+        : this.hasExplicitModelSettings()
+          ? this.modelSettings
+          : undefined;
+
+    const cloned = new Agent({
       ...this,
       ...config,
+      modelSettings,
     });
+    if (
+      !('modelSettings' in config) &&
+      !this.hasExplicitModelSettings() &&
+      Object.prototype.hasOwnProperty.call(this.modelSettings, 'store')
+    ) {
+      // Preserve storage policy without making generated model defaults explicit.
+      cloned.modelSettings.store = this.modelSettings.store;
+    }
+    return cloned;
   }
 
   /**
@@ -637,7 +827,17 @@ export class Agent<
       resumeState,
       isEnabled,
       onStream,
+      onStreamMaxPendingEvents = 1024,
     } = options;
+    if (
+      onStreamMaxPendingEvents !== null &&
+      (!Number.isSafeInteger(onStreamMaxPendingEvents) ||
+        onStreamMaxPendingEvents <= 0)
+    ) {
+      throw new UserError(
+        'onStreamMaxPendingEvents must be a positive safe integer or null.',
+      );
+    }
     // Event handlers are scoped to this agent tool instance and are not shared; we only support registration (no removal) to keep the API surface small.
     const eventHandlers = new Map<
       AgentToolEventName,
@@ -675,14 +875,71 @@ export class Agent<
           includeSchema,
         )
       : undefined;
+    const resolveContext = (
+      context: RunContext<TContext> | undefined,
+      input: unknown,
+    ) => {
+      const runContextBase: RunContext<TContext> =
+        runOptions?.context instanceof RunContext
+          ? runOptions.context
+          : typeof runOptions?.context !== 'undefined'
+            ? new RunContext(runOptions.context)
+            : context instanceof RunContext
+              ? context
+              : typeof context !== 'undefined'
+                ? new RunContext(context as TContext)
+                : new RunContext<TContext>();
+      const shouldClearToolInput =
+        !shouldCaptureToolInput &&
+        typeof runContextBase.toolInput !== 'undefined';
+      const runContext: RunContext<TContext> =
+        shouldCaptureToolInput &&
+        typeof runContextBase._forkWithToolInput === 'function'
+          ? runContextBase._forkWithToolInput(input)
+          : shouldClearToolInput &&
+              typeof runContextBase._forkWithoutToolInput === 'function'
+            ? runContextBase._forkWithoutToolInput()
+            : runContextBase;
+      return runContext;
+    };
+    const restore = async (
+      serialized: string,
+      context: RunContext<TContext> | undefined,
+      runContext: RunContext<TContext>,
+      prepared?: RunState<TContext, TAgent>,
+    ) => {
+      const contextStrategy = resumeState?.contextStrategy ?? 'merge';
+      if (contextStrategy === 'preferSerialized') {
+        return (
+          prepared ?? RunState.fromString<TContext, TAgent>(this, serialized)
+        );
+      }
+      if (contextStrategy === 'merge' && context && runContext !== context) {
+        runContext._mergeApprovalState(context);
+      }
+      if (prepared) {
+        // Publish approval changes only when this invocation actually starts.
+        runContext._mergeApprovalState(prepared._context);
+        if (contextStrategy === 'merge' && runContext.toolInput === undefined) {
+          runContext.toolInput = prepared._context.toolInput;
+        }
+        prepared._context = runContext;
+        return prepared;
+      }
+      return RunState.fromStringWithContext<TContext, TAgent>(
+        this,
+        serialized,
+        runContext,
+        { contextStrategy },
+      );
+    };
     const baseTool = tool<ToolInputParametersStrict, TContext, string>({
       name: resolvedToolName,
       description: toolDescription ?? '',
       parameters: toolParameters,
       strict: true,
       needsApproval: needsApproval as
-        | boolean
-        | ToolApprovalFunction<ToolInputParametersStrict>,
+        boolean | ToolApprovalFunction<ToolInputParametersStrict>,
       isEnabled,
       execute: async (
         params: ToolExecuteArgument<ToolInputParametersStrict>,
@@ -690,32 +947,12 @@ export class Agent<
         details?: ToolCallDetails,
       ) => {
         const typedParams = params as ToolExecuteArgument<TParameters>;
-        const runContextBase: RunContext<TContext> =
-          runOptions?.context instanceof RunContext
-            ? runOptions.context
-            : typeof runOptions?.context !== 'undefined'
-              ? new RunContext(runOptions.context)
-              : context instanceof RunContext
-                ? context
-                : typeof context !== 'undefined'
-                  ? new RunContext(context as TContext)
-                  : new RunContext<TContext>();
+        const runContext = resolveContext(context, typedParams);
         const agentToolInvocation: AgentToolInvocation = {
           toolName: details?.toolCall?.name ?? baseTool.name,
           toolCallId: details?.toolCall?.callId,
           toolArguments: details?.toolCall?.arguments,
         };
-        const shouldClearToolInput =
-          !shouldCaptureToolInput &&
-          typeof runContextBase.toolInput !== 'undefined';
-        const runContext: RunContext<TContext> =
-          shouldCaptureToolInput &&
-          typeof runContextBase._forkWithToolInput === 'function'
-            ? runContextBase._forkWithToolInput(typedParams)
-            : shouldClearToolInput &&
-                typeof runContextBase._forkWithoutToolInput === 'function'
-              ? runContextBase._forkWithoutToolInput()
-              : runContextBase;
         const resolvedInput = await resolveAgentToolInput({
           params: typedParams,
           schemaInfo,
@@ -730,40 +967,32 @@ export class Agent<
         const inheritedRunConfig = getInheritedAgentToolRunConfig(
           getAgentToolParentRunConfigFromDetails(details),
           runConfig,
+          selectModel(this.model, runConfig?.model),
         );
         const nestedRunConfig = mergeAgentToolRunConfig(
           inheritedRunConfig,
           runConfig,
         );
         const runner = new Runner(nestedRunConfig);
-        const resumeContextStrategy = resumeState?.contextStrategy ?? 'merge';
-        const resumeContext =
-          resumeContextStrategy === 'preferSerialized' ? undefined : runContext;
+        setRunnerParentUsageRecorder(runner, getToolUsageRecorder(details));
+        setRunnerInvocationSpanParent(
+          runner,
+          getToolCallParentSpanFromDetails(details),
+        );
         let runInput: string | AgentInputItem[] | RunState<TContext, TAgent> =
           resolvedInput;
         if (details?.resumeState) {
-          if (resumeContextStrategy === 'preferSerialized' || !resumeContext) {
-            runInput = await RunState.fromString<TContext, TAgent>(
-              this,
-              details.resumeState,
-            );
-          } else {
-            if (
-              resumeContextStrategy === 'merge' &&
-              context &&
-              resumeContext !== context
-            ) {
-              resumeContext._mergeApprovals(context.toJSON().approvals);
+          runInput = await restore(
+            details.resumeState,
+            context,
+            runContext,
+            getPreparedAgentToolState(details),
+          );
+          if (context && runInput._context !== context) {
+            for (const item of runInput.getInterruptions()) {
+              const rejection = context._getMcpRejection(item);
+              if (rejection) runInput._context.rejectTool(item, rejection);
             }
-            runInput = await RunState.fromStringWithContext<TContext, TAgent>(
-              this,
-              details.resumeState,
-              resumeContext,
-              {
-                contextStrategy:
-                  resumeContextStrategy === 'replace' ? 'replace' : 'merge',
-              },
-            );
           }
         }
         // Only flip to streaming mode when a handler is provided to avoid extra overhead for callers that do not need events.
@@ -772,9 +1001,25 @@ export class Agent<
           typeof onStream === 'function' || eventHandlers.size > 0;
         const configuredSignal = runOptions?.signal;
         const toolCallSignal = details?.signal;
+        const streamController = shouldStream
+          ? new AbortController()
+          : undefined;
+        if (streamController && onStreamMaxPendingEvents !== null) {
+          setAgentToolStreamBuffer(
+            runner,
+            createAgentToolStreamBuffer(
+              onStreamMaxPendingEvents,
+              streamController,
+            ),
+          );
+        }
         const { signal: combinedSignal, cleanup: cleanupSignalListeners } =
-          configuredSignal && toolCallSignal
-            ? combineAbortSignals(configuredSignal, toolCallSignal)
+          streamController || (configuredSignal && toolCallSignal)
+            ? combineAbortSignals(
+                configuredSignal,
+                toolCallSignal,
+                streamController?.signal,
+              )
             : {
                 signal: toolCallSignal ?? configuredSignal,
                 cleanup: () => {},
@@ -805,13 +1050,23 @@ export class Agent<
               Agent<TContext, AgentOutputType>
             >;
             // Drain the stream to deliver every event to registered handlers; ensure completion awaited so the nested run finishes before returning.
-            for await (const event of streamResult) {
-              await emitEvent({
-                event,
-                ...streamPayload,
-              });
+            await drainAgentToolStream(
+              streamResult,
+              (event) => emitEvent({ event, ...streamPayload }),
+              combinedSignal!,
+              streamController!,
+            );
+            if (streamResult.cancelled) {
+              const currentStep = streamResult.state._currentStep;
+              const hasCommittedOutcome =
+                (currentStep?.type === 'next_step_final_output' &&
+                  streamResult.state._currentTurnInProgress === false) ||
+                (streamResult.interruptions?.length ?? 0) > 0;
+              if (!hasCommittedOutcome) {
+                combinedSignal?.throwIfAborted();
+                throw new Error('Nested agent run was cancelled.');
+              }
             }
-            await streamResult.completed;
           }
 
           const completedResult = result as CompletedRunResult<
@@ -841,28 +1096,44 @@ export class Agent<
             );
           }
           let outputText: string;
-          if (typeof customOutputExtractor === 'function') {
+          if ((completedResult.interruptions?.length ?? 0) > 0) {
+            outputText = '';
+          } else if (typeof customOutputExtractor === 'function') {
             outputText = await customOutputExtractor(
               completedResultWithAgentToolInvocation,
             );
           } else {
+            const outputGuardrailResult =
+              completedResult.outputGuardrailResults?.at(-1);
+            // Reuse the checked value; reading finalOutput can rerun schema transforms.
+            const finalOutput = outputGuardrailResult
+              ? outputGuardrailResult.agentOutput
+              : completedResult.finalOutput;
+            const finalOutputType = outputGuardrailResult
+              ? outputGuardrailResult.agent.outputType
+              : this.outputType;
             const finalOutputText =
-              typeof completedResult.finalOutput !== 'undefined'
-                ? this.outputType === 'text'
-                  ? String(completedResult.finalOutput)
-                  : JSON.stringify(completedResult.finalOutput)
+              typeof finalOutput !== 'undefined'
+                ? finalOutputType === 'text'
+                  ? String(finalOutput)
+                  : JSON.stringify(finalOutput)
                 : undefined;
             const rawResponses = completedResult.rawResponses;
             const rawOutputText =
               rawResponses && rawResponses.length > 0
-                ? getOutputText(rawResponses[rawResponses.length - 1])
+                ? getOutputText(rawResponses[rawResponses.length - 1], {
+                    excludeCommentary:
+                      (completedResult.lastAgent?.outputType ??
+                        this.outputType) !== 'text',
+                  })
                 : undefined;
             const normalizedRawOutputText =
               typeof rawOutputText === 'string' && rawOutputText.trim() === ''
                 ? undefined
                 : rawOutputText;
             const prefersFinalOutput =
-              completedResult.state?._finalOutputSource === 'error_handler';
+              completedResult.state?._finalOutputSource === 'error_handler' ||
+              outputGuardrailResult !== undefined;
             outputText = prefersFinalOutput
               ? (finalOutputText ?? normalizedRawOutputText ?? '')
               : (normalizedRawOutputText ?? finalOutputText ?? '');
@@ -891,7 +1162,17 @@ export class Agent<
         return agentTool;
       },
     };
-    registerAgentToolSourceAgent(agentTool, this);
+    registerAgentToolSourceAgent(agentTool, this, {
+      checksHandoffs: () =>
+        (runOptions?.runHandoffInputGuardrails ??
+          runConfig?.runHandoffInputGuardrails) === true,
+      restore: (serialized, context, input) =>
+        restore(
+          serialized,
+          context,
+          resolveContext(context, input)._cloneForRunStateDeserialization(),
+        ),
+    });
 
     return agentTool;
   }
@@ -933,31 +1214,60 @@ export class Agent<
    */
   async getMcpTools(
     runContext: RunContext<TContext>,
+    tracingParent?: Span<any>,
   ): Promise<Tool<TContext>[]> {
     if (this.mcpServers.length > 0) {
+      const includeServerInToolNames =
+        this.mcpConfig.includeServerInToolNames === true;
       return getAllMcpTools({
         mcpServers: this.mcpServers,
         runContext,
-        agent: this,
-        convertSchemasToStrict: false,
+        agent: getPublicAgent(this),
+        convertSchemasToStrict: this.mcpConfig.convertSchemasToStrict === true,
+        errorFunction: this.mcpConfig.errorFunction,
+        includeServerInToolNames,
+        reservedToolNames: includeServerInToolNames
+          ? await this.getMcpToolReservedNames(runContext)
+          : undefined,
+        tracingParent,
       });
     }
 
     return [];
   }
 
+  private async getMcpToolReservedNames(
+    runContext: RunContext<TContext>,
+  ): Promise<Set<string>> {
+    const reservedToolNames = new Set(
+      this.tools
+        .filter(
+          (tool): tool is FunctionTool<TContext> => tool.type === 'function',
+        )
+        .map((tool) => tool.name),
+    );
+
+    const enabledHandoffs = await this.getEnabledHandoffs(runContext);
+    for (const handoff of enabledHandoffs) {
+      reservedToolNames.add(handoff.toolName);
+    }
+
+    return reservedToolNames;
+  }
+
   /**
-   * ALl agent tools, including the MCPl and function tools.
+   * All agent tools, including the MCP and function tools.
    *
    * @returns all configured tools
    */
   async getAllTools(
     runContext: RunContext<TContext>,
+    tracingParent?: Span<any>,
   ): Promise<Tool<TContext>[]> {
-    const mcpTools = await this.getMcpTools(runContext);
+    const mcpTools = await this.getMcpTools(runContext, tracingParent);
     const enabledTools: Tool<TContext>[] = [];
 
-    for (const candidate of this.tools) {
+    for (const candidate of [...this.tools]) {
       if (candidate.type === 'function') {
         const maybeIsEnabled = (
           candidate as { isEnabled?: ToolEnabledFunction<TContext> | boolean }
@@ -965,7 +1275,7 @@ export class Agent<
 
         const enabled =
           typeof maybeIsEnabled === 'function'
-            ? await maybeIsEnabled(runContext, this)
+            ? await maybeIsEnabled(runContext, getPublicAgent(this))
             : typeof maybeIsEnabled === 'boolean'
               ? maybeIsEnabled
               : true;
@@ -973,7 +1283,11 @@ export class Agent<
           continue;
         }
       }
-      enabledTools.push(candidate);
+      enabledTools.push(
+        candidate.type === 'function'
+          ? await applyMcpToolApprovalPolicy(candidate, this)
+          : candidate,
+      );
     }
 
     return [...mcpTools, ...enabledTools];
@@ -1012,11 +1326,33 @@ export class Agent<
       return output as ResolvedAgentOutput<TOutput>;
     }
 
-    if (typeof this.outputType === 'object') {
+    if (
+      typeof this.outputType === 'object' ||
+      typeof this.outputType === 'function'
+    ) {
       const parsed = JSON.parse(output);
 
       if (isZodObject(this.outputType)) {
         return this.outputType.parse(parsed) as ResolvedAgentOutput<TOutput>;
+      }
+
+      if (isStandardSchemaWithJSON(this.outputType)) {
+        const inputSchema = standardSchemaToJsonSchema(
+          this.outputType,
+          'input',
+        );
+        assertStandardSchemaObjectRoot(inputSchema, 'Agent output');
+        const normalized = prepareOpenAIStrictToolSchema(
+          inputSchema as JsonObjectSchema<any>,
+        ).normalizeInput(parsed);
+        return validateStandardSchema(
+          this.outputType,
+          normalized,
+        ) as ResolvedAgentOutput<TOutput>;
+      }
+
+      if (hasStandardSchemaMarker(this.outputType)) {
+        throw unsupportedStandardSchemaError();
       }
 
       return parsed as ResolvedAgentOutput<TOutput>;

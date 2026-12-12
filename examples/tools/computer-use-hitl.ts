@@ -1,28 +1,63 @@
 import { chromium, Browser, Page } from 'playwright';
 import { createInterface } from 'node:readline/promises';
-import {
-  Agent,
-  run,
-  withTrace,
-  computerTool,
-  Computer,
-  type ToolErrorFormatter,
-} from '@openai/agents';
+import { pathToFileURL } from 'node:url';
+import { Agent, run, withTrace, computerTool, Computer } from '@openai/agents';
 
 const AUTO_APPROVE_HITL = process.env.AUTO_APPROVE_HITL === '1';
-
-// This is optional
-const hitlToolErrorFormatter: ToolErrorFormatter = ({
-  kind,
-  toolType,
-  toolName,
-  defaultMessage,
-}) => {
-  if (kind !== 'approval_rejected') {
-    return defaultMessage;
-  }
-  return `Tool execution for ${toolType} tool "${toolName}" was dismissed by the user. You may ask to run it again if needed.`;
-};
+const HEADLESS = process.env.COMPUTER_USE_HEADLESS !== '0';
+const START_URL = process.env.COMPUTER_USE_START_URL;
+const DEMO_PAGE_HTML = `<!doctype html>
+<html>
+  <head>
+    <title>Tokyo Weather Demo</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        margin: 40px;
+      }
+      section {
+        max-width: 520px;
+      }
+      button {
+        font: inherit;
+        padding: 8px 12px;
+      }
+    </style>
+    <script>
+      function refreshForecast() {
+        document.querySelector('[data-testid="status"]').textContent =
+          'Forecast refreshed at demo time.';
+        document.querySelector('[data-testid="current"]').textContent =
+          'Current conditions: partly cloudy, 22C.';
+        document.querySelector('[data-testid="details"]').textContent =
+          'Wind: 37 km/h. Visibility: 10 km. Precipitation: 0.1 mm.';
+        document.querySelector('[data-testid="outlook"]').hidden = false;
+      }
+    </script>
+  </head>
+  <body>
+    <section>
+      <h1>Tokyo Weather Demo</h1>
+      <p data-testid="status">Forecast pending.</p>
+      <button type="button" onclick="refreshForecast()">Refresh forecast</button>
+      <p data-testid="current">Current conditions: not loaded.</p>
+      <p data-testid="details">Details: not loaded.</p>
+      <div data-testid="outlook" hidden>
+        <h2>Today</h2>
+        <ul>
+          <li>Morning: partly cloudy, 19C.</li>
+          <li>Noon: sunny, 20C.</li>
+          <li>Evening: partly cloudy, 20C.</li>
+          <li>Night: clear, 19C.</li>
+        </ul>
+      </div>
+    </section>
+  </body>
+</html>`;
+const AGENT_INSTRUCTIONS =
+  'You are a helpful agent. Use the browser computer tool to inspect web pages.';
+const WEATHER_PROMPT =
+  'Use the browser computer tool to click the Refresh forecast button, then summarize the Tokyo weather shown on the page.';
 
 async function confirm(question: string): Promise<boolean> {
   if (AUTO_APPROVE_HITL) {
@@ -44,7 +79,23 @@ function describeInterruption(interruption: { rawItem?: unknown }): string {
   if (rawItem && typeof rawItem === 'object') {
     const itemType = (rawItem as { type?: string }).type;
     if (itemType === 'computer_call') {
-      const action = (rawItem as { action?: { type?: string } }).action;
+      const candidate = rawItem as {
+        action?: { type?: string };
+        actions?: Array<{ type?: string }>;
+      };
+      const actions =
+        Array.isArray(candidate.actions) && candidate.actions.length > 0
+          ? candidate.actions
+          : candidate.action
+            ? [candidate.action]
+            : [];
+      const action = actions[0];
+      if (actions.length > 1) {
+        const summary = actions
+          .map((entry) => entry?.type ?? 'unknown')
+          .join(', ');
+        return `computer actions [${summary}]`;
+      }
       if (action?.type === 'type') {
         const text = (action as { text?: string }).text ?? '';
         const trimmed = text.length > 120 ? `${text.slice(0, 117)}...` : text;
@@ -83,26 +134,28 @@ function describeInterruption(interruption: { rawItem?: unknown }): string {
   return 'tool action';
 }
 
-async function singletonComputer() {
+export async function singletonComputer() {
   // If your app never runs multiple computer using agents at the same time,
   // you can create a singleton computer and use it in all your agents.
   const computer = await new LocalPlaywrightComputer().init();
   try {
     const agent = new Agent({
       name: 'Browser user',
-      model: 'computer-use-preview',
-      instructions: 'You are a helpful agent.',
+      model: 'gpt-6.2-sol',
+      instructions: AGENT_INSTRUCTIONS,
+      modelSettings: { toolChoice: 'required' },
       tools: [
         computerTool({
           computer,
           needsApproval: async (_ctx, action) =>
-            ['click', 'type', 'keypress'].includes(action.type),
+            ['click', 'double_click', 'drag', 'type', 'keypress'].includes(
+              action.type,
+            ),
         }),
       ],
-      modelSettings: { truncation: 'auto' },
     });
     await withTrace('CUA Example', async () => {
-      const result = await runWithHitl(agent, "What's the weather in Tokyo?");
+      const result = await runWithHitl(agent, WEATHER_PROMPT);
       console.log(`\nFinal response:\n${result.finalOutput}`);
     });
   } finally {
@@ -110,13 +163,14 @@ async function singletonComputer() {
   }
 }
 
-async function computerPerRequest() {
+export async function computerPerRequest() {
   // If your app runs multiple computer using agents at the same time,
   // you can create a computer per request.
   const agent = new Agent({
     name: 'Browser user',
-    model: 'computer-use-preview',
-    instructions: 'You are a helpful agent.',
+    model: 'gpt-6.2-sol',
+    instructions: AGENT_INSTRUCTIONS,
+    modelSettings: { toolChoice: 'required' },
     tools: [
       computerTool({
         // initialize a new computer for each run and dispose it after the run is complete
@@ -137,23 +191,20 @@ async function computerPerRequest() {
           // or return true to acknowledge all pending safety checks
         },
         needsApproval: async (_ctx, action) =>
-          ['click', 'type', 'keypress'].includes(action.type),
+          ['click', 'double_click', 'drag', 'type', 'keypress'].includes(
+            action.type,
+          ),
       }),
     ],
-    modelSettings: { truncation: 'auto' },
   });
   await withTrace('CUA Example', async () => {
-    const result = await runWithHitl(agent, "What's the weather in Tokyo?");
+    const result = await runWithHitl(agent, WEATHER_PROMPT);
     console.log(`\nFinal response:\n${result.finalOutput}`);
   });
 }
 
 async function runWithHitl(agent: Agent<unknown, any>, input: string) {
-  let result = await run(agent, input, {
-    // this is optional: when you want to customize the error response from a tool,
-    // you can use this toolErrorFormatter option for it
-    toolErrorFormatter: hitlToolErrorFormatter,
-  });
+  let result = await run(agent, input);
   while (result.interruptions?.length) {
     const state = result.state;
     for (const interruption of result.interruptions) {
@@ -164,14 +215,14 @@ async function runWithHitl(agent: Agent<unknown, any>, input: string) {
       if (approved) {
         state.approve(interruption);
       } else {
-        state.reject(interruption);
+        // Optional: provide a custom rejection message for the agent to see.
+        // If not provided, toolErrorFormatter (if configured) or the SDK default is used.
+        state.reject(interruption, {
+          message: `Tool execution for "${interruption.name}" was dismissed by the user. You may ask to run it again if needed.`,
+        });
       }
     }
-    result = await run(agent, state, {
-      // this is optional: when you want to customize the error response from a tool,
-      // you can use this toolErrorFormatter option for it
-      toolErrorFormatter: hitlToolErrorFormatter,
-    });
+    result = await run(agent, state);
   }
   return result;
 }
@@ -233,12 +284,16 @@ class LocalPlaywrightComputer implements Computer {
   async _get_browser_and_page(): Promise<[Browser, Page]> {
     const [width, height] = this.dimensions;
     const browser = await chromium.launch({
-      headless: false,
+      headless: HEADLESS,
       args: [`--window-size=${width},${height}`],
     });
     const page = await browser.newPage();
     await page.setViewportSize({ width, height });
-    await page.goto('https://www.bing.com/');
+    if (START_URL) {
+      await page.goto(START_URL, { waitUntil: 'domcontentloaded' });
+    } else {
+      await page.setContent(DEMO_PAGE_HTML, { waitUntil: 'domcontentloaded' });
+    }
     return [browser, page];
   }
 
@@ -349,18 +404,23 @@ class LocalPlaywrightComputer implements Computer {
   }
 }
 
-const mode = (process.argv[2] ?? '').toLowerCase();
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  const mode = (process.argv[2] ?? '').toLowerCase();
 
-if (mode === 'singleton') {
-  // Choose singleton mode for cases where concurrent runs are not expected.
-  singletonComputer().catch((error) => {
-    console.error(error);
-    process.exit(1);
-  });
-} else {
-  // Default to per-request mode to avoid sharing state across runs.
-  computerPerRequest().catch((error) => {
-    console.error(error);
-    process.exit(1);
-  });
+  if (mode === 'singleton') {
+    // Choose singleton mode for cases where concurrent runs are not expected.
+    singletonComputer().catch((error) => {
+      console.error(error);
+      process.exit(1);
+    });
+  } else {
+    // Default to per-request mode to avoid sharing state across runs.
+    computerPerRequest().catch((error) => {
+      console.error(error);
+      process.exit(1);
+    });
+  }
 }

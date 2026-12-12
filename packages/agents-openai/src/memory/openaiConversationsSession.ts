@@ -2,17 +2,20 @@ import OpenAI from 'openai';
 import type { AgentInputItem, Session } from '@openai/agents-core';
 import { getDefaultOpenAIClient, getDefaultOpenAIKey } from '../defaults';
 import { convertToOutputItem, getInputItems } from '../openaiResponsesModel';
-import { protocol } from '@openai/agents-core';
+import { protocol, UserError } from '@openai/agents-core';
 import type { ConversationItem as APIConversationItem } from 'openai/resources/conversations/items';
 import type { Message as APIConversationMessage } from 'openai/resources/conversations/conversations';
 import {
   OPENAI_SESSION_API,
   type OpenAISessionApiTagged,
 } from './openaiSessionApi';
+import type { OpenAIClient } from '../openaiClient';
+
+const MAX_ITEMS_PER_CREATE = 20;
 
 export type OpenAIConversationsSessionOptions = {
   conversationId?: string;
-  client?: OpenAI;
+  client?: OpenAIClient;
   apiKey?: string;
   baseURL?: string;
   organization?: string;
@@ -20,9 +23,9 @@ export type OpenAIConversationsSessionOptions = {
 };
 
 export async function startOpenAIConversationsSession(
-  client?: OpenAI,
+  client?: OpenAIClient,
 ): Promise<string> {
-  const resolvedClient = client ?? resolveClient({});
+  const resolvedClient = client ? (client as OpenAI) : resolveClient({});
   const response = await resolvedClient.conversations.create({ items: [] });
   return response.id;
 }
@@ -35,6 +38,7 @@ export class OpenAIConversationsSession
 
   #client: OpenAI;
   #conversationId?: string;
+  #sessionOperation: Promise<void> = Promise.resolve();
 
   constructor(options: OpenAIConversationsSessionOptions = {}) {
     this.#client = resolveClient(options);
@@ -46,19 +50,33 @@ export class OpenAIConversationsSession
   }
 
   async getSessionId(): Promise<string> {
-    if (!this.#conversationId) {
-      this.#conversationId = await startOpenAIConversationsSession(
-        this.#client,
-      );
-    }
-
-    return this.#conversationId;
+    return this.#runSessionOperation(() => this.#getSessionId());
   }
 
   async getItems(limit?: number): Promise<AgentInputItem[]> {
-    const conversationId = await this.getSessionId();
+    return this.#runItemOperation((conversationId) =>
+      this.#getItems(conversationId, limit),
+    );
+  }
+
+  async #getItems(
+    conversationId: string,
+    limit?: number,
+  ): Promise<AgentInputItem[]> {
     // Convert each API item into the Agent SDK's input shape. Some API payloads expand into multiple items.
     const toAgentItems = (item: APIConversationItem): AgentInputItem[] => {
+      if (item.type === 'message' && item.role === 'system') {
+        const message = item as APIConversationMessage;
+        return [
+          {
+            id: item.id,
+            type: 'message',
+            role: 'system',
+            content: normalizeSystemMessageContent(message.content),
+          },
+        ];
+      }
+
       if (item.type === 'message' && item.role === 'user') {
         const message = item as APIConversationMessage;
         return [
@@ -72,9 +90,17 @@ export class OpenAIConversationsSession
                   return { type: 'input_text', text: c.text };
                 } else if (c.type === 'input_image') {
                   if (c.image_url) {
-                    return { type: 'input_image', image: c.image_url };
+                    return {
+                      type: 'input_image',
+                      image: c.image_url,
+                      ...(c.detail !== undefined ? { detail: c.detail } : {}),
+                    };
                   } else if (c.file_id) {
-                    return { type: 'input_image', image: { id: c.file_id } };
+                    return {
+                      type: 'input_image',
+                      image: { id: c.file_id },
+                      ...(c.detail !== undefined ? { detail: c.detail } : {}),
+                    };
                   }
                 } else if (c.type === 'input_file') {
                   if (c.file_data) {
@@ -143,7 +169,7 @@ export class OpenAIConversationsSession
     const itemGroups: AgentInputItem[][] = [];
     let total = 0;
     const iterator = this.#client.conversations.items.list(conversationId, {
-      limit,
+      limit: Math.min(limit, 100),
       order: 'desc' as const,
     });
 
@@ -174,42 +200,126 @@ export class OpenAIConversationsSession
     return orderedItems;
   }
 
+  prepareHistoryItemForModelInput(item: AgentInputItem): AgentInputItem {
+    return stripAssistantReplayMetadata(item);
+  }
+
+  prepareHistoryItemsForPersistenceComparison(
+    items: AgentInputItem[],
+  ): AgentInputItem[] {
+    return normalizeItemsForConversationPersistence(
+      items,
+    ) as unknown as AgentInputItem[];
+  }
+
+  preserveReasoningItemIdsForPersistence(): boolean {
+    return true;
+  }
+
   async addItems(items: AgentInputItem[]): Promise<void> {
+    await this.#writeItems(items, 'append');
+  }
+
+  async replaceHistoryWithCompaction(items: AgentInputItem[]): Promise<void> {
+    await this.#writeItems(items, 'replace');
+  }
+
+  async #writeItems(
+    items: AgentInputItem[],
+    operation: 'append' | 'replace',
+  ): Promise<void> {
     if (!items.length) {
       return;
     }
 
-    const conversationId = await this.getSessionId();
-    const sanitizedItems = stripIdsAndProviderData(items);
-    await this.#client.conversations.items.create(conversationId, {
-      items: getInputItems(sanitizedItems),
+    await this.#runItemOperation(async (conversationId) => {
+      const sanitizedItems = normalizeItemsForConversationPersistence(items);
+      if (!sanitizedItems.length) {
+        return;
+      }
+      if (sanitizedItems.length <= MAX_ITEMS_PER_CREATE) {
+        await this.#client.conversations.items.create(conversationId, {
+          items: sanitizedItems,
+        });
+        return;
+      }
+
+      // The compaction item and its retained suffix must become visible together.
+      if (operation === 'replace') {
+        throw new UserError(
+          `A conversation compaction replacement must fit within one request of ${MAX_ITEMS_PER_CREATE} items.`,
+        );
+      }
+
+      // A lost acknowledgment can leave an accepted batch in the conversation.
+      for (
+        let start = 0;
+        start < sanitizedItems.length;
+        start += MAX_ITEMS_PER_CREATE
+      ) {
+        await this.#client.conversations.items.create(
+          conversationId,
+          { items: sanitizedItems.slice(start, start + MAX_ITEMS_PER_CREATE) },
+          { maxRetries: 0 },
+        );
+      }
     });
   }
 
   async popItem(): Promise<AgentInputItem | undefined> {
-    const conversationId = await this.getSessionId();
-    const [latest] = await this.getItems(1);
-    if (!latest) {
-      return undefined;
-    }
+    return this.#runItemOperation(async (conversationId) => {
+      const [latest] = await this.#getItems(conversationId, 1);
+      if (!latest) {
+        return undefined;
+      }
 
-    const itemId = (latest as { id?: string }).id;
-    if (itemId) {
-      await this.#client.conversations.items.delete(itemId, {
-        conversation_id: conversationId,
-      });
-    }
+      const itemId = (latest as { id?: string }).id;
+      if (itemId) {
+        await this.#client.conversations.items.delete(itemId, {
+          conversation_id: conversationId,
+        });
+      }
 
-    return latest;
+      return latest;
+    });
   }
 
   async clearSession(): Promise<void> {
+    await this.#runSessionOperation(async () => {
+      if (!this.#conversationId) {
+        return;
+      }
+
+      await this.#client.conversations.delete(this.#conversationId);
+      this.#conversationId = undefined;
+    });
+  }
+
+  async #getSessionId(): Promise<string> {
     if (!this.#conversationId) {
-      return;
+      this.#conversationId = await startOpenAIConversationsSession(
+        this.#client,
+      );
     }
 
-    await this.#client.conversations.delete(this.#conversationId);
-    this.#conversationId = undefined;
+    return this.#conversationId;
+  }
+
+  async #runItemOperation<T>(
+    operation: (conversationId: string) => Promise<T>,
+  ): Promise<T> {
+    return this.#runSessionOperation(async () =>
+      operation(await this.#getSessionId()),
+    );
+  }
+
+  #runSessionOperation<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.#sessionOperation.then(operation);
+    this.#sessionOperation = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
   }
 }
 
@@ -217,13 +327,21 @@ export class OpenAIConversationsSession
 //  Internals
 // --------------------------------------------------------------
 
-function stripIdsAndProviderData(items: AgentInputItem[]): AgentInputItem[] {
+function normalizeItemsForConversationPersistence(
+  items: AgentInputItem[],
+): OpenAI.Responses.ResponseInputItem[] {
+  const normalizedItems = stripProviderModelForConversationPersistence(items);
+  return stripConversationPersistenceMetadata(getInputItems(normalizedItems));
+}
+
+function stripProviderModelForConversationPersistence(
+  items: AgentInputItem[],
+): AgentInputItem[] {
   return items.map((item) => {
     if (Array.isArray(item) || item === null || typeof item !== 'object') {
       return item;
     }
     // Conversations API rejects unknown top-level fields (e.g., model merged from providerData).
-    // Only strip providerData.model from message-like items; keep IDs intact for tool linkage.
     const rest = { ...(item as Record<string, unknown>) };
     const providerData = (item as { providerData?: unknown }).providerData;
 
@@ -239,6 +357,93 @@ function stripIdsAndProviderData(items: AgentInputItem[]): AgentInputItem[] {
     }
     return rest as AgentInputItem;
   });
+}
+
+function normalizeSystemMessageContent(
+  content: APIConversationMessage['content'],
+): string {
+  if (typeof content === 'string') {
+    return content;
+  }
+
+  if (!Array.isArray(content)) {
+    return '';
+  }
+
+  return content
+    .map((item) =>
+      item.type === 'input_text' || item.type === 'text' ? item.text : null,
+    )
+    .filter((item): item is string => item !== null)
+    .join('\n');
+}
+
+const CONVERSATION_ITEM_TYPES_WITH_PRESERVED_IDS = new Set([
+  'reasoning',
+  'program',
+  'program_output',
+]);
+
+function stripConversationPersistenceMetadata(
+  items: OpenAI.Responses.ResponseInputItem[],
+): OpenAI.Responses.ResponseInputItem[] {
+  return items.flatMap((item) => {
+    if (Array.isArray(item) || item === null || typeof item !== 'object') {
+      return [item];
+    }
+    const record = item as unknown as Record<string, unknown>;
+    if (isUnpersistableReasoningItem(record)) {
+      return [];
+    }
+    const {
+      providerData: _providerData,
+      provider_data: _provider_data,
+      ...rest
+    } = record;
+    if (
+      typeof rest.type !== 'string' ||
+      !CONVERSATION_ITEM_TYPES_WITH_PRESERVED_IDS.has(rest.type)
+    ) {
+      delete rest.id;
+    }
+    return [rest as unknown as OpenAI.Responses.ResponseInputItem];
+  });
+}
+
+function isUnpersistableReasoningItem(item: Record<string, unknown>): boolean {
+  return (
+    item.type === 'reasoning' &&
+    typeof item.id !== 'string' &&
+    typeof item.encrypted_content !== 'string'
+  );
+}
+
+function stripAssistantReplayMetadata(item: AgentInputItem): AgentInputItem {
+  if (Array.isArray(item) || item === null || typeof item !== 'object') {
+    return item;
+  }
+
+  const record = item as Record<string, unknown>;
+  if (record.type !== 'message' || record.role !== 'assistant') {
+    return item;
+  }
+
+  const {
+    id: _id,
+    providerData,
+    provider_data: _provider_data,
+    ...rest
+  } = record;
+  if (
+    typeof rest.phase === 'undefined' &&
+    providerData &&
+    typeof providerData === 'object' &&
+    !Array.isArray(providerData) &&
+    typeof (providerData as Record<string, unknown>).phase !== 'undefined'
+  ) {
+    rest.phase = (providerData as Record<string, unknown>).phase;
+  }
+  return rest as AgentInputItem;
 }
 
 const INPUT_CONTENT_TYPES = new Set([
@@ -280,11 +485,11 @@ function isResponseOutputItemArray(
 
 function resolveClient(options: OpenAIConversationsSessionOptions): OpenAI {
   if (options.client) {
-    return options.client;
+    return options.client as OpenAI;
   }
 
   return (
-    getDefaultOpenAIClient() ??
+    (getDefaultOpenAIClient() as OpenAI | undefined) ??
     new OpenAI({
       apiKey: options.apiKey ?? getDefaultOpenAIKey(),
       baseURL: options.baseURL,

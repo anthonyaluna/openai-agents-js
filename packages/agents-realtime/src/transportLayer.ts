@@ -1,6 +1,7 @@
 import { EventEmitter } from '@openai/agents-core/_shims';
 import {
   RealtimeClientMessage,
+  RealtimeAudioFormat,
   RealtimeSessionConfig,
   RealtimeUserInput,
 } from './clientMessages';
@@ -50,9 +51,17 @@ export type RealtimeTransportLayerConnectOptions = {
  * The transport layer is the layer that handles the connection to the model
  * and the communication with the model.
  */
-export interface RealtimeTransportLayer
-  extends EventEmitter<RealtimeTransportEventTypes> {
+export interface RealtimeTransportLayer extends EventEmitter<RealtimeTransportEventTypes> {
   status: 'connected' | 'disconnected' | 'connecting' | 'disconnecting';
+
+  /**
+   * The default format for both input and output audio. RealtimeSession calls this
+   * when constructed, before applying caller configuration. Transports that omit
+   * this hook retain the session's PCM 24 kHz defaults. Explicit caller formats
+   * take precedence over this default; partial audio settings retain it for
+   * directions without an explicit format.
+   */
+  getDefaultAudioFormat?(): RealtimeAudioFormat;
 
   /**
    * Establishes the connection to the model and keeps the connection alive
@@ -71,6 +80,14 @@ export interface RealtimeTransportLayer
    * @param event - The event to send
    */
   sendEvent(event: RealtimeClientMessage): void;
+
+  /**
+   * Requests a new response for the current conversation turn. Implementations may defer the
+   * underlying `response.create` until the server has fully finished the prior response.
+   *
+   * @param response - Optional one-off response override payload.
+   */
+  requestResponse?(response?: Record<string, any>): void;
 
   /**
    * Sends a text message to the model
@@ -145,9 +162,11 @@ export interface RealtimeTransportLayer
    * Sends a response for an MCP tool call
    * @param approvalRequest - The approval request to respond to
    * @param approved - Whether the tool call was approved or rejected
+   * @param reason - Optional rejection text for the provider/model.
    */
   sendMcpResponse(
     approvalRequest: RealtimeMcpCallApprovalRequestItem,
     approved: boolean,
+    reason?: string,
   ): void;
 }

@@ -1,14 +1,23 @@
-import { Span as TSpan } from './spans';
+import type { FunctionSpanData, Span as TSpan } from './spans';
 import { Trace } from './traces';
-import logger from '../logger';
+import logger, { logModelAndToolActionError } from '../logger';
 import {
   timer as _timer,
   isTracingLoopRunningByDefault,
 } from '@openai/agents-core/_shims';
 import type { Timeout, Timer } from '../shims/interface';
 import { tracing } from '../config';
+import { combineAbortSignals } from '../utils/abortSignals';
+import { NOOP_TRACE_OR_SPAN_ID } from './utils';
 
 type Span = TSpan<any>;
+
+function isNoopSpan(span: Span): boolean {
+  return (
+    span.traceId === NOOP_TRACE_OR_SPAN_ID ||
+    span.spanId === NOOP_TRACE_OR_SPAN_ID
+  );
+}
 
 /**
  * Interface for processing traces
@@ -35,6 +44,22 @@ export interface TracingProcessor {
    * Called when a span is started
    */
   onSpanStart(span: Span): Promise<void>;
+
+  /**
+   * Receive the call ID for a runner function tool after span start. The
+   * runner awaits this hook before processing the call, so return promptly.
+   * A guardrail or approval can prevent execution. Match by span since a
+   * resumed call can have another span with the same ID. Hook failures
+   * do not fail the run.
+   *
+   * Opting in exposes untrusted, potentially sensitive IDs even when
+   * traceIncludeSensitiveData is false. This hook adds nothing to the span
+   * or its export. Disabled tracing and manual spans never trigger it.
+   */
+  onFunctionToolCallId?(
+    span: TSpan<FunctionSpanData>,
+    callId: string,
+  ): void | Promise<void>;
 
   /**
    * Called when a span is ended
@@ -73,14 +98,36 @@ export class ConsoleSpanExporter implements TracingExporter {
       return;
     }
 
+    let skipped = 0;
     for (const item of items) {
+      if (logger.dontLogModelData || logger.dontLogToolData) {
+        console.log(
+          item.type === 'trace'
+            ? '[Exporter] Export trace. Trace data is redacted.'
+            : '[Exporter] Export span. Span data is redacted.',
+        );
+        continue;
+      }
       if (item.type === 'trace') {
         console.log(
           `[Exporter] Export trace traceId=${item.traceId} name=${item.name}${item.groupId ? ` groupId=${item.groupId}` : ''}`,
         );
       } else {
-        console.log(`[Exporter] Export span: ${JSON.stringify(item)}`);
+        let serialized: string;
+        try {
+          serialized = JSON.stringify(item);
+        } catch {
+          skipped++;
+          continue;
+        }
+        console.log(`[Exporter] Export span: ${serialized}`);
       }
+    }
+
+    if (skipped > 0) {
+      logger.warn(
+        `[non-fatal] Tracing: skipped ${skipped} of ${items.length} items during serialization.`,
+      );
     }
   }
 }
@@ -116,6 +163,8 @@ export class BatchTraceProcessor implements TracingProcessor {
   #timeout: Timeout | null = null;
   #exportInProgress = false;
   #timeoutAbortController: AbortController | null = null;
+  #activeExportAbortControllers = new Set<AbortController>();
+  #activeExportPromises = new Set<Promise<void>>();
 
   constructor(
     exporter: TracingExporter,
@@ -127,7 +176,7 @@ export class BatchTraceProcessor implements TracingProcessor {
     }: BatchTraceProcessorOptions = {},
   ) {
     this.#maxQueueSize = maxQueueSize;
-    this.#maxBatchSize = maxBatchSize;
+    this.#maxBatchSize = maxBatchSize >= 1 ? Math.floor(maxBatchSize) : 1;
     this.#scheduleDelay = scheduleDelay;
     this.#exportTriggerSize = maxQueueSize * exportTriggerRatio;
     this.#exporter = exporter;
@@ -175,7 +224,10 @@ export class BatchTraceProcessor implements TracingProcessor {
     }
   }
 
-  async #exportBatches(force: boolean = false): Promise<void> {
+  async #exportBatches(
+    force: boolean = false,
+    signal?: AbortSignal,
+  ): Promise<void> {
     if (this.#buffer.length === 0) {
       return;
     }
@@ -184,18 +236,77 @@ export class BatchTraceProcessor implements TracingProcessor {
       `Exporting batches. Force: ${force}. Buffer size: ${this.#buffer.length}`,
     );
 
-    if (force || this.#buffer.length < this.#maxBatchSize) {
-      const toExport = [...this.#buffer];
-      this.#buffer = [];
-      this.#exportInProgress = true;
-      await this.#exporter.export(toExport);
-      this.#exportInProgress = false;
-    } else if (this.#buffer.length > 0) {
-      const batch = this.#buffer.splice(0, this.#maxBatchSize);
-      this.#exportInProgress = true;
-      await this.#exporter.export(batch);
-      this.#exportInProgress = false;
+    // Detach a single snapshot so later arrivals stay queued. Track all of
+    // its batches together for concurrent flushes and shutdown.
+    const items = this.#buffer.splice(
+      0,
+      force ? this.#buffer.length : this.#maxBatchSize,
+    );
+    this.#exportInProgress = true;
+    const activeExportAbortController = new AbortController();
+    this.#activeExportAbortControllers.add(activeExportAbortController);
+    const combinedSignal = combineAbortSignals(
+      signal,
+      activeExportAbortController.signal,
+    );
+    const exportPromise = (async () => {
+      try {
+        for (let i = 0; i < items.length; i += this.#maxBatchSize) {
+          if (combinedSignal.signal?.aborted) break;
+          const batch = items.slice(i, i + this.#maxBatchSize);
+          try {
+            await this.#exporter.export(batch, combinedSignal.signal);
+          } catch (error) {
+            logModelAndToolActionError(
+              logger,
+              'Tracing exporter failed to export batch',
+              error,
+            );
+          }
+        }
+      } finally {
+        combinedSignal.cleanup();
+        this.#activeExportAbortControllers.delete(activeExportAbortController);
+        this.#exportInProgress = this.#activeExportAbortControllers.size > 0;
+      }
+    })();
+    this.#activeExportPromises.add(exportPromise);
+    try {
+      await exportPromise;
+    } finally {
+      this.#activeExportPromises.delete(exportPromise);
     }
+  }
+
+  #abortActiveExports(): void {
+    for (const controller of this.#activeExportAbortControllers) {
+      controller.abort();
+    }
+  }
+
+  async #waitForShutdownProgress(signal?: AbortSignal): Promise<void> {
+    await new Promise<void>((resolve) => {
+      if (signal?.aborted) {
+        resolve();
+        return;
+      }
+
+      const state: { timeout?: Timeout } = {};
+      const cleanup = () => {
+        if (state.timeout) {
+          this.#timer.clearTimeout(state.timeout);
+        }
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const done = () => {
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => done();
+
+      state.timeout = this.#timer.setTimeout(done, 500);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
   async onTraceStart(trace: Trace): Promise<void> {
@@ -215,40 +326,60 @@ export class BatchTraceProcessor implements TracingProcessor {
   }
 
   async shutdown(timeout?: number): Promise<void> {
+    let shutdownTimeout: Timeout | undefined;
+    const shutdownAbortController = timeout
+      ? (this.#timeoutAbortController ?? new AbortController())
+      : undefined;
+
     if (timeout) {
-      this.#timer.setTimeout(() => {
-        // force shutdown the HTTP request
-        this.#timeoutAbortController?.abort();
+      this.#timeoutAbortController = shutdownAbortController ?? null;
+      shutdownTimeout = this.#timer.setTimeout(() => {
+        // Force shutdown the HTTP request.
+        shutdownAbortController?.abort();
+        this.#abortActiveExports();
       }, timeout);
+
+      if (typeof shutdownTimeout.unref === 'function') {
+        shutdownTimeout.unref();
+      }
     }
 
-    logger.debug('Shutting down gracefully');
-    while (this.#buffer.length > 0) {
-      logger.debug(
-        `Waiting for buffer to empty. Items left: ${this.#buffer.length}`,
-      );
-      if (!this.#exportInProgress) {
-        // no current export in progress. Forcing all items to be exported
-        await this.#exportBatches(true);
+    try {
+      logger.debug('Shutting down gracefully');
+      while (this.#buffer.length > 0 || this.#exportInProgress) {
+        logger.debug(
+          `Waiting for buffer to empty. Items left: ${this.#buffer.length}`,
+        );
+        if (!this.#exportInProgress && this.#buffer.length > 0) {
+          // No current export in progress. Forcing all items to be exported.
+          await this.#exportBatches(true, shutdownAbortController?.signal);
+        }
+        if (shutdownAbortController?.signal.aborted) {
+          logger.debug('Timeout reached, force flushing');
+          break;
+        }
+        // Using setTimeout to add to the event loop and keep this alive until done.
+        await this.#waitForShutdownProgress(shutdownAbortController?.signal);
       }
-      if (this.#timeoutAbortController?.signal.aborted) {
-        logger.debug('Timeout reached, force flushing');
-        await this.#exportBatches(true);
-        break;
+      logger.debug('Buffer empty. Exiting');
+    } finally {
+      if (shutdownTimeout) {
+        this.#timer.clearTimeout(shutdownTimeout);
       }
-      // using setTimeout to add to the event loop and keep this alive until done
-      await new Promise((resolve) => this.#timer.setTimeout(resolve, 500));
-    }
-    logger.debug('Buffer empty. Exiting');
-    if (this.#timer && this.#timeout) {
-      // making sure there are no more requests
-      this.#timer.clearTimeout(this.#timeout);
+      if (this.#timer && this.#timeout) {
+        // Making sure there are no more requests.
+        this.#timer.clearTimeout(this.#timeout);
+      }
     }
   }
 
   async forceFlush(): Promise<void> {
+    const inFlightExports = [...this.#activeExportPromises];
     if (this.#buffer.length > 0) {
       await this.#exportBatches(true);
+    }
+    if (inFlightExports.length > 0) {
+      await Promise.all(inFlightExports);
     }
   }
 }
@@ -273,7 +404,37 @@ export class MultiTracingProcessor implements TracingProcessor {
     for (const processor of this.#processors) {
       processor.shutdown();
     }
-    this.#processors = processors;
+    // A replacement has a new identity even if the caller reuses the array.
+    this.#processors = processors.slice();
+  }
+
+  /** @internal Capture the recipients before any start handler can replace them. */
+  _captureFunctionToolCallId(span: Span) {
+    const processors = this.#processors;
+    const recipients = processors.flatMap((processor) => {
+      try {
+        const callback = processor.onFunctionToolCallId;
+        return callback ? [callback.bind(processor)] : [];
+      } catch {
+        logger.error(
+          'Tracing processor failed to provide onFunctionToolCallId',
+        );
+        return [];
+      }
+    });
+    if (!recipients.length) return;
+
+    return async (callId: string) => {
+      for (const notify of recipients) {
+        if (processors !== this.#processors) return;
+        try {
+          await notify(span, callId);
+        } catch {
+          // The exception itself may contain the call ID.
+          logger.error('Tracing processor failed during onFunctionToolCallId');
+        }
+      }
+    };
   }
 
   async onTraceStart(trace: Trace): Promise<void> {
@@ -298,6 +459,56 @@ export class MultiTracingProcessor implements TracingProcessor {
     for (const processor of this.#processors) {
       await processor.onSpanEnd(span);
     }
+  }
+
+  /**
+   * Dispatches a completed trace lifecycle to every registered processor without
+   * calling Trace.start() or Trace.end().
+   */
+  async dispatchTrace(trace: Trace): Promise<void> {
+    if (trace.traceId === NOOP_TRACE_OR_SPAN_ID) {
+      return;
+    }
+
+    await this.onTraceStart(trace);
+    await this.onTraceEnd(trace);
+  }
+
+  /**
+   * Dispatches a completed span lifecycle to every registered processor without
+   * calling Span.start() or Span.end().
+   */
+  async dispatchSpan(span: Span): Promise<void> {
+    if (isNoopSpan(span)) {
+      return;
+    }
+
+    await this.onSpanStart(span);
+    await this.onSpanEnd(span);
+  }
+
+  /**
+   * Dispatches a span start event to every registered processor without calling
+   * Span.start().
+   */
+  async dispatchSpanStart(span: Span): Promise<void> {
+    if (isNoopSpan(span)) {
+      return;
+    }
+
+    await this.onSpanStart(span);
+  }
+
+  /**
+   * Dispatches a span end event to every registered processor without calling
+   * Span.end().
+   */
+  async dispatchSpanEnd(span: Span): Promise<void> {
+    if (isNoopSpan(span)) {
+      return;
+    }
+
+    await this.onSpanEnd(span);
   }
 
   async shutdown(timeout?: number): Promise<void> {

@@ -12,7 +12,7 @@ import {
 } from '@openai/agents';
 import { z } from 'zod';
 
-import { FileSession } from './sessions';
+import { FileSession } from './sessions/index.ts';
 
 const TOOL_ECHO = 'approved_echo';
 const TOOL_NOTE = 'approved_note';
@@ -430,7 +430,7 @@ async function main() {
     process.exit(1);
   }
 
-  const modelOverride = process.env.HITL_MODEL ?? 'gpt-5.2';
+  const modelOverride = process.env.HITL_MODEL ?? 'gpt-6.2-sol';
   await runFileSessionScenario(modelOverride);
   await runOpenAISessionScenario(modelOverride);
 }

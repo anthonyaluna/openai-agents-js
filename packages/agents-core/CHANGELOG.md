@@ -1,5 +1,613 @@
 # @openai/agents-core
 
+## 0.23.2
+
+### Patch Changes
+
+- ab6167e: fix(deps): update SDK dependencies and preserve filesystem snapshot timeouts and nonexpiring images with Modal 0.7 and 0.11.
+- 1e6f260: fix: preserve replayed user messages when an input guardrail forwards its input to another agent after standalone compaction.
+- 735ee42: fix(build): Preserve ESM and CommonJS SDK builds and declarations with TypeScript 6.
+- 11fa1d1: fix(tracing): When tracing or a span is disabled, the debug logger gets a fixed message. It no longer receives trace objects, span objects, or creation options.
+- c47bb2d: fix: prevent stack overflows when tool parameters use recursive Zod object getters (#2883)
+- 0992265: fix: let callers opt into replaying retained user messages from standalone compaction on fresh runs with the same session wrapper (#2851)
+- 9558baa: fix: skip automatic compaction after replaying retained user messages when the saved history already exceeds maxRollbackItems (#2851, #2855)
+- 8fde5ee: fix(sandbox): Record the exit code on a Unix local shell span when a command run without a TTY exits normally. The span for the call that collects the result gets the code. Thanks to @aikins01 for the report and polling tests (#2183).
+- f2abc2c: fix: keep cached MCP tool lists separate when generated server names collide under the default cache key (#2846)
+- 85a13c3: fix(deps): update tar to 8.0.4
+- b6570db: fix: update the tar dependency to 8.0.3.
+- 02e97a0: fix: update the tar dependency to 8.0.2.
+- 6653c6c: fix(core): expose hosted MCP request arguments on RunToolApprovalItem
+
+## 0.23.1
+
+### Patch Changes
+
+- 5c708cf: feat(core): Pass the tool call ID to apply_patch editors, including the sandbox function fallback (#2094).
+- dad5f76: fix(core): Require `@modelcontextprotocol/client` ^2.3.0 for its default redirect restrictions in SSE and Streamable HTTP (#2794). Modern tool listing stops on a repeated cursor only when the tools also repeat. If the tools change, listing continues and can hit `maxListPages`. Legacy clients still reject repeated cursors.
+- 90fc5e5: fix(mcp): Keep refused redirects out of tool discovery traces and tool output. Redirect errors now report the operation and HTTP status without the response body, reason phrase or destination. HTTP errors keep their SDK code and status (follow-up to #2794).
+- fb98a1f: fix(core): Preserve response-level `providerData` in `rawResponses` for streamed runs (#2808).
+- d8ecae1: docs(core): Clarify when the runner uses an agent's model or the runner default (#2707).
+- 8720442: fix: Preserve exact tool approval decisions when changing defaults, including saved runs.
+- 93f5dc6: fix(realtime): honor OPENAI_AGENTS_DISABLE_TRACING for Realtime API tracing (#2768)
+- c8eb1d7: fix(core): stop model retries once a parallel input guardrail has tripped (#2770)
+
+## 0.23.0
+
+### Minor Changes
+
+- ccceb64: fix(sandbox): require current trusted manifests when restoring environment values and reject unbound persisted secret references
+
+### Patch Changes
+
+- 5bd88d8: fix: keep nested approvals from `Agent.asTool()` when a `customOutputExtractor` is set by skipping the extractor until the nested run completes (#2099).
+- 31ca2f0: fix(tracing): keep logging valid spans when the console exporter skips an unserializable span (#2383)
+- efe1bde: Update compatible dependencies and preserve nested response usage details with the existing bounded schema.
+- 57d891f: fix(session): defer automatic compaction for pending shell, apply_patch, and computer approvals (#2784)
+- 78b7d5d: fix(core): end owned traces when the traced operation throws
+- 32e078b: fix(core): Respect `maxBatchSize` when flushing traces or shutting down the batch trace processor.
+- 90a6b52: fix: preserve sandbox permission checks in macOS test fixtures.
+- 3262619: fix(core): Allow MCP server names and custom tool cache keys such as `constructor` and `__proto__` during discovery and invalidation.
+- 049dbb3: fix(core): retain redacted tool results in session history after out-of-order approvals
+- d8ae689: fix: require replay-safety evidence before retrying hosted MCP requests
+- ad5567d: fix(core): preserve completed sibling results and callback values on approval resume (#2267)
+- 63db723: fix(core): do not emit agent_tool_end when an input guardrail stops a function tool before agent_tool_start (#2101)
+- f096f03: fix: Stream function-tool input to AI SDK UI as arguments arrive (#2317).
+- 624e535: Preserve permission checks in macOS test fixtures.
+- a5dc41f: fix(core): refresh cached MCP tools after invalidation by server name
+- fbc3175: fix(core): release pending and replaced stdio and SSE MCP connections without closing a newer client
+- 704b121: fix(core): Block retries of timed-out streams when the provider explicitly marks replay as unsafe.
+- 7e73b67: fix: preserve rejected tool results on session resume and cancel pending AI SDK UI stream reads
+- 28b6f80: fix(core): close SDK-owned sandbox sessions when startup fails
+- b9d6542: fix(core): allow overlapping tool listings on sessionless Streamable HTTP MCP servers (#2047)
+- 7e17ce6: fix(core): skip shell and apply_patch actions cancelled before execution
+- 4abbb83: fix(openai): snapshot appended messages before queuing compaction session writes
+- ebcef75: fix(core): exclude assistant commentary from structured final output (#2095)
+
+## 0.22.0
+
+### Minor Changes
+
+- be4f1f9: fix: Preserve bounded JSON usage metadata and reuse OpenAI wire types; breaking types require narrowing usage details, Realtime image content, nullable MCP descriptions, unknown schemas/tracing metadata, and optional transcription breakdowns; saved states retain schema 1.23 when compatible and use 1.24 for richer metadata or newer nested runs.
+
+### Patch Changes
+
+- 50f6b68: fix: refresh compatible SDK, toolchain, and example dependencies
+- 9b33d73: fix: materialize resources added to running Docker sessions inside the container with the sandbox user's permissions and enforce resource copy limits.
+- c1fd369: feat: Expose MCP discovery annotations on converted function tools for application use.
+- 409df96: fix(session): defer automatic Responses compaction for pending tool approvals
+- 52fcb57: fix: allow sandbox clients to prepare manifest environments in their execution context (#2077).
+- c1764e7: fix(agents-core): Resume guarded terminal tool runs after a nested approval.
+- 7589b9c: fix(sandbox): validate workspace archives before replacing existing files
+- 56e5365: fix(openai): Default reasoning effort to `none` for function tools and handoffs on the OpenAI Chat Completions API with `gpt-6-sol` and `gpt-6-luna`, matching openai/openai-agents-python#5420.
+- 3fdc610: fix: remove retry advice from the default tool error message (openai/openai-agents-python#5632)
+- a6cc47e: feat(tracing): Expose offered Chat Completions tool definitions on generation spans when sensitive data capture is enabled. Custom processors and custom export destinations can inspect the definitions. Hosted OpenAI trace exports omit them.
+- 6da8df7: feat(core): allow source agents to recover from handoff invocation errors (openai/openai-agents-python#5418)
+- ef68227: fix: Reject unfinished official Chat Completions streams and describe missing stream completion (openai/openai-agents-python#5211, openai/openai-agents-python#5457).
+- 85e7d05: fix: preserve edited files during case-only moves in the UnixLocal sandbox
+- 35b24d7: Update Zod to 4.6.6 while preserving saved guardrail checkpoints with omitted metadata.
+
+## 0.21.0
+
+### Minor Changes
+
+- 989513a: fix: Preserve bounded nested numeric token usage breakdowns across streamed runs, usage accounting, and saved run state (schema 1.23, with backward reads of earlier snapshots; #2082); usage detail values now require narrowing to numbers before arithmetic.
+- 7b05470: feat: Remove the Runloop sandbox provider and its public API; see the [migration guide](https://github.com/openai/openai-agents-js/tree/main/examples/sandbox/extensions#migrating-from-runloop) for supported alternatives.
+
+### Patch Changes
+
+- 976579e: fix: recognize GPT-6 Astra, Sol, Luna, and GPT-6.1 Sol in sandbox dynamic compaction thresholds (#2068).
+
+## 0.20.0
+
+### Minor Changes
+
+- 836cb50: fix: default automatic MCP tool discovery to 64 pages; set maxListPages explicitly for larger listings
+- 8ee5055: fix: Require trusted Python 3 for UnixLocal file operations and reject disabled protection. Honor `runAs` for file tools and replace edited files without modifying other hardlinks. Updates now require writable parent directories and preserve ordinary permissions and ownership.
+- 8567e09: fix: count model calls after approval resumes toward maxTurns; callers needing a follow-up model response at the limit must increase maxTurns.
+
+### Patch Changes
+
+- 40f7de2: fix: redact unchecked terminal tool output in cancelled session checkpoints while preserving completion history; defer validation for caller-owned RunState resumes
+- 05241c7: fix: preserve hosted MCP discovery provenance across tool identity collisions and session reuse; older namespace-only history requires rediscovery.
+- 4137680: fix: recognize namespace-shaped tool search discovery for deferred hosted MCP calls (#2044).
+- b89905c: fix: Preserve computer tool initializers and serialize each run's resolved computer across overlapping runs.
+- d8fa6c3: fix: Warn when computer calls have pending safety checks without an onSafetyCheck handler, and clarify the callback's opt-in behavior.
+- 9e32e88: fix: Bound streamable HTTP session termination by the client session timeout and cancel stalled cleanup requests.
+- 2f3591b: fix: preserve sticky permission bits through manifest normalization and local and remote materialization, and reapply manifest sticky intent to restored Unix-local and Docker snapshot directories
+
+## 0.19.0
+
+### Minor Changes
+
+- 39d5e9e: fix: bound agent tool streaming callbacks to 1024 pending events by default, with onStreamMaxPendingEvents to adjust the limit or restore unlimited buffering with null.
+- f0f3066: fix: reject started checkpoints without completed initial input validation, including older snapshots without completion evidence; restart with the original input and context.
+- aeef9e1: fix: bind resumed MCP calls to their original recipients and require a fresh run for historical pending function calls without recipient provenance.
+- 39decd7: fix: bind conditional tool approvals to isolated normalized execution input in core and Realtime, re-evaluate current policies on durable approval resumes, reject uncopyable normalized values before conditional approval, and preserve invalid-input handling (#1914, #1915).
+- 3515c29: fix: redact default function-tool and Realtime approval parse failures; require explicit invocation policy for sensitive error traces and clarify when custom errorFunction feedback applies.
+
+### Patch Changes
+
+- c55d64d: fix: add an optional rollback item budget for Responses session compaction.
+- c345409: feat: add optional page limits for automatic MCP tool listing
+- a0b1c6f: fix: Preserve current permanent function approval decisions when restoring nested runs from saved state.
+- 9c94138: fix: honor the invoking Runner's sensitive-data tracing policy in Codex spans, including mixed CommonJS and ESM applications.
+- c3e02d2: fix: Refresh cached sandbox application tools and preserve public agent identity in tool filters.
+- f80c91c: fix: Preserve guarded final outputs, including empty strings, in default Agent.asTool output extraction.
+- 3949bb1: fix: Apply static MCP tool filters when discovering tools without full agent and run context.
+- 186f6ec: fix: Trim local workspace logical path separators in linear time.
+- fdaf0a6: fix: handle MCP tools from one server whose names normalize to the same function tool name
+- 817161d: build: Generate package metadata with native Node.js TypeScript support.
+- 20e5946: chore: Run PTY signal regression tests with native Node.js instead of the tsx CLI.
+- ec8bb33: fix: Preserve post-construction agent storage settings through model requests and cloning.
+- 9623a22: fix: preserve multiline skill frontmatter descriptions and keep nested fields out of skill index metadata.
+- 58844c7: fix: Withhold unvetted final assistant output from session history when output guardrails fail to complete.
+- d0e5d43: fix: Keep parent transport overrides out of agent tool runs with an explicit Model while preserving common settings and explicit child overrides.
+- 2127475: fix: preserve stored history excluded from the latest successful model exchange during automatic compaction.
+- b9a4fb8: fix: respect sensitive-data trace settings for escaping tool callbacks.
+- 7f135af: fix: update compatible runtime and development dependencies.
+- ee65014: fix: Reject read-only host binds combined with privileged in-container Docker storage before provider or filesystem effects.
+- 00eef0c: fix: Reject selected handoff input filters with server-managed conversationId or previousResponseId before handoff side effects; use client-managed history or a Session without continuation options instead.
+- 218a2b8: fix: snapshot configured tool candidates during asynchronous enablement so in-place array changes do not duplicate or skip tools.
+- 8ac97df: fix: Reject computer calls without aborting the run when onSafetyCheck explicitly returns false.
+- 96aa754: fix: respect sensitive tracing settings for computer safety-check callback errors and enclosing run-span error names.
+- 7efc536: fix: update compatible workspace dependencies while preserving supported provider and Expo versions.
+- 8a26e30: fix: Serialize hosted MCP approval tool references without live configuration.
+- 4ef9008: fix: Preserve cached MCP tools for unrelated servers with colon-suffixed names when invalidating another server's cache (#1976).
+- f507590: fix: accept deferred hosted MCP listings before tool-search results (#1978)
+- d187747: fix: Apply current MCP tool filters on every lookup while reusing cached tool discovery.
+- fc2d2a4: feat: allow configuring phase-two memory consolidation turns.
+- 0bdea85: fix: Compute sandbox parent paths in linear time while preserving existing path semantics.
+- a9b543b: fix: preserve prompt formatting when rendering large multiline skill descriptions.
+- 06bbcc0: chore: migrate tracing test mocks to Vitest 5.
+
+## 0.18.0
+
+### Minor Changes
+
+- 064fcb2: fix: protect UnixLocal file/editor operations with optional auto/required/off Python support, and run Docker file APIs inside a running container with GNU utilities and mounted path grants; Docker editor updates enforce a 10 MB source limit.
+
+### Patch Changes
+
+- b665b0e: fix: recover unloaded deferred calls through opt-in model-visible errors and built-in client search, with required Responses wire defaults, live source-Agent ownership, and server-side search preserved for deferred hosted MCP tools (#1855).
+- 19d0b5f: fix: capture the final computer screenshot once per action batch (#1735)
+
+## 0.17.2
+
+### Patch Changes
+
+- 8d1f019: fix: preserve explicit settings for GPT-5-and-newer models and concrete model instances, default gpt-6-astra reasoning to low, and use adapter-declared prompt model selection when applying implicit defaults (#1849).
+
+## 0.17.1
+
+### Patch Changes
+
+- dd1becb: feat: allow labels on Docker sandbox containers
+- 0b94437: fix: detach source usage records during aggregation
+- d7ed6b2: feat: allow custom messages for output guardrail-blocked tool results
+- b09622f: fix: deduplicate MCP server ownership and refresh active server state after close
+- 6721ccd: fix: isolate cached MCP tool definitions from caller and filter mutations
+- c15c3ac: fix: correct typo in agent tools JSDoc comment
+- 3261264: fix: preserve buffered PTY output without waiting for background descendants.
+- 9be3e39: fix: prevent sandbox Git repository inputs from being interpreted as host Git options.
+- b4fa898: fix: handle rejected async tracing processor hooks from synchronous span lifecycle methods
+- 8e862b3: fix: honor end-of-file hunks when the file ends in a newline
+- 05e5851: feat: add server-wide MCP tool guardrails
+- 0b949bc: fix: preserve serialized approval resume ownership
+- c0a6718: fix: preserve pending approvals before handoffs and recover resumed handoffs after Session append failures
+- b1a41cf: fix: preserve concurrent wrapper writes by skipping automatic session compaction when the run no longer owns its history snapshot.
+- 5c3c3b4: fix: preserve CRLF line endings when applyDiff inserts or replaces lines in CRLF files. (#1804)
+- cd5a2c8: fix(core): preserve handoff callback errors after input validation
+- e668ea1: refactor: isolate historical RunState compaction restoration without changing snapshot compatibility or session reconciliation.
+- eb690a4: fix: recover failed resumed Session writes before continuing runs
+- c3bfb2c: fix: reject unsuccessful OpenAI Responses terminal states without losing billed usage
+- d364ef2: refactor: share Zod description lookup across structured agent input and JSON Schema conversion.
+- 0035d33: fix: strip output-only created_by metadata at replay boundaries
+- d19101e: fix: preserve deferred tool identity across approval checkpoints
+- a9e3214: fix: bound WebSocket startup cleanup, settle acquired PTY resources, and stabilize local PTY exit regression coverage
+- 92d1d9c: fix: Preserve tool-search Agent attribution across handoffs and history replay; persisted discovery requires a unique logical Agent name, and unattributed or ambiguous history requires a new search.
+- 2dc21b6: fix(core): wait for in-flight trace exports during force flush (#1812)
+
+## 0.17.0
+
+### Minor Changes
+
+- 33fe55c: fix: redact blocked tool outputs and aliases from replay state
+
+## 0.16.1
+
+### Patch Changes
+
+- 2896600: feat: add run-scoped sandbox working directories
+- acedac3: feat: allow Docker sandboxes to disable networking
+- b93163b: feat: add Modal sandbox CPU and memory options
+- 8ece061: docs: document Agent.clone list property sharing
+- 937fb98: fix(sandbox): trace effective run-scoped sandbox paths
+- 861ba39: fix: honor exact call approval decisions before sticky defaults
+- f4bd821: fix: validate dynamic sandbox compaction threshold ratios before use
+- 51fb859: feat: add provider-neutral model call timeouts (#894)
+- e3aaeea: fix: require raster signatures for view_image output
+
+## 0.16.0
+
+### Minor Changes
+
+- b727790: feat: add scripted model, sandbox session, and Realtime testing utilities
+
+### Patch Changes
+
+- bedb045: fix: isolate interruption result arrays from pending approvals
+- 442cedb: fix: finalize max-turn handler items after guardrails and persistence
+- ede1fb9: fix: detach RunState interruption snapshots
+- f639953: fix: detach Manifest arguments in scripted sandbox call snapshots
+- e2cbca8: fix: reject partially matched stacked apply-diff anchors
+- c5eda7e: feat: allow model-input filters to preserve item identity
+- d4ef614: fix: detach automatically generated scripted model stream events
+- 77343dd: fix: redact invalid structured tool output diagnostics
+- 200c20e: fix: snapshot sandbox HTTP event sink headers
+- 85a5ddb: fix: apply stacked diff anchors sequentially
+- d385c10: fix: avoid redundant Standard Schema validation without dynamic approval
+- aa6dd2d: feat: support Standard Schema tool inputs and structured agent outputs
+- d7fd0cf: fix: keep cached MCP tool arrays private from callers
+- 26bc638: fix: describe and test granted view_image paths
+
+## 0.15.0
+
+### Minor Changes
+
+- 442cfe3: feat: require OpenAI Node SDK v7.2 or later
+- 41f5011: feat: switch the default OpenAI model to gpt-5.6-luna when no model is explicitly configured
+- 5b5a7cb: feat: support MCP 2026-07-28 negotiation with legacy fallback
+
+### Patch Changes
+
+- 00def07: feat: allow applications to explicitly approve unsafe model request replays
+- d1c585d: feat: support React Native package conditions for portable core and Realtime shims
+- ba85cda: fix: redact structured final-output errors
+- daefc63: fix: preserve complete AI SDK response text and item ordering (#1593)
+- 2ce5c25: test: cover trusted external rclone config paths
+- 398a592: fix: normalize strict tool arguments without widening unsupported JSON schemas
+- 75af3ee: feat: add durable pending input to resumable run state
+- 1f617f9: fix: bind tool approvals and completed replays to canonical invocations
+- d308e1d: fix: make `StreamedRunResult.currentTurn` report only model turns that reach the request boundary, including across resumed runs
+- 09d5065: fix: preserve free-form MCP object schemas
+- 81e0066: feat: pass run context to opted-in custom sessions
+- c122399: fix: invalidate MCP tool caches and metadata across lifecycle changes and concurrent listings
+- 9b97dd2: fix: publish completed guardrail results when a sibling fails
+- 8249c45: fix: serialize MCP manager lifecycle operations
+- e006790: test: add immutable historical RunState compatibility coverage
+- 512f340: test: enforce silent unit test output
+- 066a03c: fix: restrict sandbox mount credentials and preserve final local process output
+- b7cb351: fix: reject overly deep strict JSON schemas safely
+- d48b2b0: fix: scope persistent hosted MCP approvals by server and tool identity
+- 96201ba: fix: preserve structured tool outputs in RunState
+- c7a91e6: feat: preserve raw provider usage payloads on request
+
+## 0.14.3
+
+### Patch Changes
+
+- 31bc820: feat: add idempotent session history transactions
+- 90781d8: fix: preserve committed tool effects when output guardrails block final output
+- 08169df: fix: cancel and drain sibling tool work after a concurrent failure
+- 1154aa0: fix: include every paginated MCP tool in agent tool discovery
+- 15ac711: fix: resolve ambiguous tool and handoff names consistently with a warning by default and an opt-in error policy, including owner-scoped approvals for nested agents
+- 59fa3fc: fix: preserve completed tool guardrail results on run errors
+- 2d5d040: fix: deduplicate provider-identified model inputs without breaking causal item order
+- 427331f: fix: preserve repeated session history provenance
+- 4bb80e4: fix: name Runner task spans after their configured or restored workflow
+- 78f8581: fix: preserve inline compaction items across turns
+- b4a90f9: test: capture expected MCP and session recovery logs without stderr noise
+- 9416c96: test: split RunState coverage into parallel suites and silence collision warnings
+- f431475: fix: redact invalid tool argument errors by default
+- 9cbba54: fix: preserve approved tool results when output guardrails trip
+- 0f9b12e: fix: normalize closed typeless object schemas in strict tools
+- 92a0809: fix: enforce sandbox output budgets across core and extension providers
+- 1eaa425: fix: ignore invalid environment paths for default sandbox snapshots
+
+## 0.14.2
+
+### Patch Changes
+
+- e8de524: fix: clean MCP servers before reconnecting
+- b4b8b21: fix: redact MCP URL credentials from external metadata
+- 7255289: fix: redact endpoint credentials from MCP transport errors
+- 25e1cf0: feat: preserve sandbox environment secret references
+
+## 0.14.1
+
+### Patch Changes
+
+- e4158f1: fix: allow Docker command workdirs within sandbox path grants (#1539)
+- 73abbdc: fix: support native Windows host paths in sandbox path grants (#1537)
+- 48094d0: fix: preserve Docker path-grant sessions with verified live reuse and safe snapshot fallback
+- 58e3a43: fix: export lifecycle hook and agent tool helper types (#1534)
+
+## 0.14.0
+
+### Minor Changes
+
+- f7771c1: feat: add default task and turn tracing with a per-run opt-out
+- 67e9733: feat: disable sensitive model and tool data logging by default with a programmatic opt-in
+
+### Patch Changes
+
+- 457166e: fix: redact sensitive tool and model data from error logs
+- b907917: fix: propagate run cancellation to MCP tool requests (#1530)
+- 02ef342: feat: add Programmatic Tool Calling with caller-aware replay, runtime-validated Zod outputs, configuration preflight, examples, and explicit unsupported-adapter errors
+- b45fd21: fix: preserve assistant message phases across Responses history and replay
+- efdd60e: fix: fail closed when dynamic tool approval receives invalid arguments
+- e4f3293: fix(core): reconcile non-streaming function tool cancellation safely (#1521)
+- fa7c36f: fix: honor sensitive logging flags across runtime error and payload paths
+- a3092ca: fix: distinguish missing sandbox paths from inaccessible files and provider failures
+- 68cc86b: fix: parse SELinux security-context markers in permission strings
+- 4461a35: fix(core): wait for cancelled stream cleanup before resolving completion (#1521)
+- 84aed6e: fix(core): propagate streamed cancellation to function tools without replaying settled work (#1521)
+
+## 0.13.5
+
+### Patch Changes
+
+- 2437c35: feat: add AI SDK provider-executed tool search support (#1479)
+- 72ca4bc: fix: correlate streamed text deltas with completed output items (#1484)
+- f1ae0b4: fix: decode persisted binary sandbox manifest content without host base64 globals
+
+## 0.13.4
+
+### Patch Changes
+
+- a1670ce: fix: fail zodJsonSchemaCompat union/tuple conversion instead of silently dropping unconvertible members
+
+  When the fallback zod-to-JSON-schema converter met a union (or tuple) member it could not convert — for example a discriminated-union variant containing `z.preprocess` — it silently filtered the member out and emitted the remaining schema. The result looked valid but forbade outputs the Zod schema accepts: an agent whose `outputType` union lost a variant could never emit that action under structured outputs. Conversion now fails the whole union/tuple so the caller raises the existing descriptive `UserError` instead of degrading the model's output space.
+
+## 0.13.3
+
+### Patch Changes
+
+- a1ea36f: test: improve retry, MCP approval, and Realtime sequencing coverage
+- 4292ecc: fix: avoid installing tracing process-lifecycle listeners in workerd and browsers
+
+## 0.13.2
+
+### Patch Changes
+
+- 4c14038: fix: remove the MCP shim initialization cycle
+- e5b75e1: feat: support GPT-5.6 reasoning and prompt-cache request controls
+- 240b6eb: fix: restore run usage when deserializing RunState
+
+## 0.13.1
+
+### Patch Changes
+
+- 532ab2b: fix: support openai-node v6.46.0 usage types
+- ec48462: feat: add GPT-5.6 model defaults, reasoning, and sandbox compaction support
+
+## 0.13.0
+
+## 0.12.1
+
+### Patch Changes
+
+- f064c56: fix: prevent acknowledged tool results from replaying on resume (#1435)
+- b65face: chore: correct explicit model flag spelling
+- 59a67c4: fix: reject invalid handoff input filters before invoking handoffs
+- 81d654f: feat: add invalid final output recovery handler
+- 5f57fe1: test: improve agents-core and agents-extensions coverage
+- dc7864a: refactor: consolidate internal runtime helpers and adapter normalization
+
+## 0.12.0
+
+### Patch Changes
+
+- e044d14: fix: tailor remote mount edit guidance to writable editor paths
+- a8f81cd: fix: avoid reevaluating resolved tool approvals
+- c450c2b: fix: parse special filesystem permission bits by position
+- 5350aad: fix: await sibling guardrails after execution failures
+- 395699e: chore: upgrade openai package to the latest version
+- f990172: fix: preserve empty array tool outputs as text
+
+## 0.11.8
+
+### Patch Changes
+
+- dd64ba6: feat: add opt-in pre-approval tool input guardrails
+- b740fb3: feat: add SDK-only custom data for tool outputs
+
+## 0.11.7
+
+### Patch Changes
+
+- edd0a07: fix: expose sandbox error retryability metadata
+- dfbc3b0: feat(mcp): expose serializable full tool results
+
+## 0.11.6
+
+### Patch Changes
+
+- 13f7662: feat: add tracing span lifecycle dispatch helpers
+
+## 0.11.5
+
+### Patch Changes
+
+- 8dc0069: feat: add configurable tracing ID generation
+- d2a4687: feat: add Handoff clone overrides
+- 1ce5404: feat: add opt-in recovery for missing function tools
+- 60bba25: fix: make Runner modelProvider optional
+- 4f28a02: feat: add RunState trace clearing for resumed runs
+- 647810d: feat: add scoped trace context helpers
+- 26624a5: fix: guard session persistence debug env access
+- b84c1c4: feat: add completed tracing lifecycle dispatch helpers
+- cb0b532: fix: restore browser tracing context and add context storage injection
+- 1151713: fix: add public Usage JSON restoration helpers
+
+## 0.11.4
+
+### Patch Changes
+
+- 087ce4b: fix: preserve Conversations reasoning identities without replaying omitted IDs
+- 2c993cf: fix: preserve local approval rejection reasons
+- f36e7b2: fix: abort active tracing exports on shutdown timeout
+
+## 0.11.3
+
+### Patch Changes
+
+- 2d39801: fix: make tracing shutdown best-effort on process exit
+
+## 0.11.2
+
+### Patch Changes
+
+- 3f855d4: fix: allow callback-only handoff hooks without input schemas
+- 077876e: fix: keep output guardrail tripwires behind sibling completion
+- 9e6d1e3: fix: drop reasoning items orphaned by dropped tool calls
+- 2b5c8d2: fix: exclude computer instances from provider detection
+- 398b21f: test: isolate and speed up slow sandbox tests
+- 8e59259: fix: add configurable sandbox archive extraction limits
+- c5731d1: fix: guard no-op tracing span ids
+- 81508e8: fix: preserve GitRepo root subpath aliases while validating unsafe subpaths
+- 8d2f707: fix: preserve latest response id when resuming server-managed runs
+- 6883833: fix: keep trace batch processing alive after exporter errors
+- b0d2a68: fix: validate sandbox GitRepo subpaths before materialization
+
+## 0.11.1
+
+### Patch Changes
+
+- e4a7557: fix: align Blaxel sandbox errors, timeouts, and pause-on-exit behavior
+- 1a61a5c: fix: preserve sandbox environment resolvers across manifest merges
+
+## 0.11.0
+
+### Minor Changes
+
+- eb81397: fix: require extra path grants for local sandbox sources outside the base directory
+- 295229c: fix: upgrade realtime defaults and model support for gpt-realtime-2
+
+## 0.10.1
+
+### Patch Changes
+
+- 0cd060f: fix: validate hosted MCP approval policies
+
+## 0.10.0
+
+### Minor Changes
+
+- 2e7e48a: feat: switch the default model to gpt-5.4-mini
+
+### Patch Changes
+
+- 3546add: feat: allow maxTurns null to disable turn limits
+- 0e7cbf0: feat: add function tool execution concurrency config
+- d31526b: feat: accept manifest init shorthands in sandbox configuration
+- 0630108: feat: align local MCP config with the Python SDK
+
+## 0.9.1
+
+### Patch Changes
+
+- 06f425a: fix: avoid replaying assistant conversation item IDs from OpenAI Conversations history
+- dde1037: fix: preserve duplicate-name agent identity in RunState serialization
+- a081190: fix: #1190 reconcile streamed function calls when server-managed runs abort
+
+## 0.9.0
+
+### Minor Changes
+
+- 00b4032: fix: align sandbox mounts with Python and protect rclone credentials
+- 2e1d626: feat: add sandbox agents core runtime and extension provider package groundwork
+- 6e50eca: fix: narrow sandbox public entrypoint
+
+### Patch Changes
+
+- 16c26e7: fix: keep public sandbox agent identity in model filters
+- 2d2501a: fix: support sandbox filesystem runAs for compatible providers
+- a34f506: feat: add model settings support for context management
+- 30681be: fix: surface model refusals during run resolution
+- 4a879bb: feat: add tool item convenience accessors
+
+## 0.8.5
+
+## 0.8.4
+
+### Patch Changes
+
+- 34c07ef: test: stabilize streamed run result leak tests
+- 4b13496: fix: deduplicate trace provider shutdown cleanup.
+- 7929f7a: fix: handle legacy discriminated union fallback schemas
+
+## 0.8.3
+
+### Patch Changes
+
+- 850c91c: fix: #1148 reject duplicate agent names in RunState serialization
+
+## 0.8.2
+
+### Patch Changes
+
+- 4b99d53: chore: format agents-core and agents-realtime sources
+- fe67fb3: test: remove flaky concurrent streamable HTTP reconnect coverage
+- 8424092: fix: avoid reconnect barrier false positives in MCP retry test
+- 88d2539: docs: fix typo in hosted MCP comment
+- 50edd08: fix: harden streamable HTTP reconnect test barriers
+- 1531038: fix: update default reasoning effort for newer models
+
+## 0.8.1
+
+### Patch Changes
+
+- 1227865: fix: harden streamable HTTP reconnect test synchronization
+- 6f49230: fix: hide streamed final output after output guardrail failures
+- 4470af6: fix: #1122 hide ignored handoffs without breaking managed continuations
+
+## 0.8.0
+
+### Patch Changes
+
+- e2e434a: fix: recover segmented assistant output in agent tools and finalization
+- 4f1824f: fix: remove reasoning and approval placeholders from handoff filters
+- 0ff9a25: feat: add MCP resource wrappers and streamable session ids
+- 05dd513: fix(mcp): resolve MCP server wrapper issues
+
+## 0.7.2
+
+### Patch Changes
+
+- 5f86461: fix: avoid replaying orphan hosted shell calls across turns
+- dc97919: fix: prune orphan hosted shell calls from public history
+
+## 0.7.1
+
+### Patch Changes
+
+- 7fc871a: feat: #279 add OpenAI raw model stream event narrowing helpers
+
+## 0.7.0
+
+### Minor Changes
+
+- 9bcc3f3: feat: #855 add opt-in model retry policies across models
+
+## 0.6.0
+
+### Patch Changes
+
+- 8a5135a: fix: #1070 preserve MCP image mimeType in tool outputs
+- b2e5236: fix: rehydrate custom client tool_search runtime tools on RunState resume
+- 94c18cd: fix: fold unreleased run state schema changes into 1.8
+- 98a62a2: test: add coverage for helper edge cases and conversation session branches
+- 559f3d8: fix: allow GA computer tools without display metadata
+- 4e6b3fb: fix: migrate ComputerTool to the GA computer tool
+- ddd97d5: feat: add Responses tool search support
+
+## 0.5.4
+
+### Patch Changes
+
+- 7ff108b: feat: add custom rejection messages for approval rejects
+
 ## 0.5.3
 
 ### Patch Changes
@@ -14,11 +622,7 @@
 - 85cdea4: fix: preserve OpenAI Responses request IDs in raw responses
 - 3da9364: fix: include `type` in `buildEnum` fallback schema for enum definitions
 
-  The fallback JSON Schema converter omitted the `type` field from enum schemas,
-  producing `{ enum: [...] }` instead of `{ type: "string", enum: [...] }`.
-  Providers following OpenAPI 3.0 conventions (e.g. Google Gemini) rejected these
-  schemas. The fix infers the type from enum values, matching the behavior of the
-  primary path's vendored zod-to-json-schema parsers.
+  The fallback JSON Schema converter omitted the `type` field from enum schemas, producing `{ enum: [...] }` instead of `{ type: "string", enum: [...] }`. Providers following OpenAPI 3.0 conventions (e.g. Google Gemini) rejected these schemas. The fix infers the type from enum values, matching the behavior of the primary path's vendored zod-to-json-schema parsers.
 
 ## 0.5.1
 
@@ -34,15 +638,9 @@
 
 - 40c1709: fix(agents-core): respect tracingDisabled for function tool calls
 
-  `buildApprovalRejectionResult` and `runApprovedFunctionTool` called
-  `withFunctionSpan()` directly, bypassing the `tracingDisabled` /
-  `getCurrentTrace()` guard that the existing `withToolFunctionSpan` helper
-  provides. This caused span creation even when `tracingDisabled: true` was
-  set in `RunConfig`, and could trigger "No existing trace found" errors.
+  `buildApprovalRejectionResult` and `runApprovedFunctionTool` called `withFunctionSpan()` directly, bypassing the `tracingDisabled` / `getCurrentTrace()` guard that the existing `withToolFunctionSpan` helper provides. This caused span creation even when `tracingDisabled: true` was set in `RunConfig`, and could trigger "No existing trace found" errors.
 
-  Both functions now use `withToolFunctionSpan`, consistent with
-  `executeShellActions`, `executeApplyPatchOperations`, and
-  `executeComputerActions`.
+  Both functions now use `withToolFunctionSpan`, consistent with `executeShellActions`, `executeApplyPatchOperations`, and `executeComputerActions`.
 
 ## 0.4.14
 

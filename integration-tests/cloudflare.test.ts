@@ -1,20 +1,41 @@
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { execa as execaBase, ResultPromise } from 'execa';
+import path from 'node:path';
+
+import { createIntegrationSubprocessEnv } from './_helpers/env';
+import { requireEnvVar, withManagedFile } from './_helpers/prereqs';
 
 const execa = execaBase({
   cwd: './integration-tests/cloudflare-workers/worker',
+  env: createIntegrationSubprocessEnv(),
 });
 
 let server: ResultPromise;
+const devVarsPath = path.join(
+  process.cwd(),
+  'integration-tests',
+  'cloudflare-workers',
+  'worker',
+  '.dev.vars',
+);
+let cleanupDevVars: (() => Promise<void>) | undefined;
 
 describe('Cloudflare Workers', () => {
   beforeAll(async () => {
-    // Remove lock file to avoid errors
+    // Remove lock file to avoid errors.
     await execa`rm -f package-lock.json`;
     console.log('[cloudflare] Removing node_modules');
     await execa`rm -rf node_modules`;
     console.log('[cloudflare] Installing dependencies');
     await execa`npm install`;
+    const apiKey = requireEnvVar(
+      'OPENAI_API_KEY',
+      'the Cloudflare Workers integration test',
+    );
+    cleanupDevVars = await withManagedFile(
+      devVarsPath,
+      `OPENAI_API_KEY=${apiKey}\n`,
+    );
     console.log('[cloudflare] Starting server');
     server = execa`npm run start`;
     await new Promise((resolve) => {
@@ -29,7 +50,7 @@ describe('Cloudflare Workers', () => {
         server.kill();
       }
     });
-  }, 60000);
+  });
 
   test('should be able to run', { timeout: 60000 }, async () => {
     const response = await fetch('http://localhost:8787/');
@@ -72,6 +93,9 @@ describe('Cloudflare Workers', () => {
   afterAll(async () => {
     if (server) {
       server.kill();
+    }
+    if (cleanupDevVars) {
+      await cleanupDevVars();
     }
   });
 });

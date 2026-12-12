@@ -13,7 +13,13 @@ export {
   ToolUseBehavior,
   ToolUseBehaviorFlags,
 } from './agent';
-export type { CompletedAgentToolInvocationRunResult } from './agent';
+export type {
+  AgentTool,
+  AgentToolOptions,
+  AgentToolOptionsWithDefault,
+  AgentToolOptionsWithParameters,
+  CompletedAgentToolInvocationRunResult,
+} from './agent';
 export { Computer } from './computer';
 export { ShellAction, ShellResult, ShellOutputResult, Shell } from './shell';
 export {
@@ -26,8 +32,11 @@ export {
   AgentsError,
   GuardrailExecutionError,
   InputGuardrailTripwireTriggered,
+  InvalidToolOutputError,
   MaxTurnsExceededError,
   ModelBehaviorError,
+  ModelRefusalError,
+  ModelTimeoutError,
   OutputGuardrailTripwireTriggered,
   ToolInputGuardrailTripwireTriggered,
   ToolOutputGuardrailTripwireTriggered,
@@ -36,6 +45,7 @@ export {
   UserError,
   SystemError,
 } from './errors';
+export type { ToolOutputErrorContext } from './errors';
 export {
   RunAgentUpdatedStreamEvent,
   RunRawModelStreamEvent,
@@ -79,6 +89,7 @@ export {
   getHandoff,
   getTransferMessage,
   Handoff,
+  HandoffCloneOptions,
   handoff,
   HandoffInputData,
   HandoffEnabledFunction,
@@ -86,6 +97,8 @@ export {
 export { assistant, system, user } from './helpers/message';
 export {
   extractAllTextOutput,
+  RunCompactionItem,
+  RunInputItem,
   RunHandoffCallItem,
   RunHandoffOutputItem,
   RunItem,
@@ -94,20 +107,39 @@ export {
   RunToolApprovalItem,
   RunToolCallItem,
   RunToolCallOutputItem,
+  RunToolSearchCallItem,
+  RunToolSearchOutputItem,
 } from './items';
 export { AgentHooks } from './lifecycle';
+export type { AgentHookEvents, RunHookEvents } from './lifecycle';
 export { getLogger } from './logger';
+export { setSensitiveDataLoggingEnabled } from './config';
 export { applyDiff } from './utils/applyDiff';
 export {
   getAllMcpTools,
   invalidateServerToolsCache,
   mcpToFunctionTool,
+  MCPCallToolOptions,
+  MCPBlobResourceContent,
+  CallToolResult,
+  CallToolResultContent,
+  MCPListResourcesParams,
+  MCPListResourcesResult,
+  MCPListResourceTemplatesResult,
+  MCPReadResourceResult,
+  MCPResource,
+  MCPResourceContent,
+  MCPResourceTemplate,
   MCPServer,
+  MCPServerWithResources,
   MCPServerStdio,
   MCPServerStreamableHttp,
   MCPServerSSE,
+  MCPTextResourceContent,
   GetAllMcpToolsOptions,
+  MCPToolApprovalPolicy,
   MCPToolCacheKeyGenerator,
+  MCPToolErrorFunction,
 } from './mcp';
 export {
   MCPServers,
@@ -119,6 +151,8 @@ export {
   MCPToolFilterCallable,
   MCPToolFilterContext,
   MCPToolFilterStatic,
+  MCPToolCustomDataContext,
+  MCPToolCustomDataExtractor,
   MCPToolMetaContext,
   MCPToolMetaResolver,
   createMCPToolStaticFilter,
@@ -126,10 +160,19 @@ export {
 export {
   Model,
   ModelProvider,
+  ModelRetryAdvice,
+  ModelRetryAdviceRequest,
+  ModelRetryBackoffSettings,
+  ModelRetryNormalizedError,
+  ModelRetrySettings,
   ModelRequest,
   ModelResponse,
   ModelSettings,
+  ModelSettingsContextManagement,
   ModelSettingsToolChoice,
+  RetryDecision,
+  RetryPolicy,
+  RetryPolicyContext,
   SerializedHandoff,
   SerializedTool,
   SerializedOutputType,
@@ -142,6 +185,7 @@ export {
   isGpt5Default,
 } from './defaultModel';
 export { setDefaultModelProvider } from './providers';
+export { retryPolicies } from './runner/modelRetry';
 export { RunResult, StreamedRunResult } from './result';
 export {
   IndividualRunOptions,
@@ -157,6 +201,12 @@ export type {
   CallModelInputFilterArgs,
   ToolErrorFormatter,
   ToolErrorFormatterArgs,
+  OutputGuardrailBlockedMessageArgs,
+  OutputGuardrailBlockedMessageFormatter,
+  ToolExecutionConfig,
+  ToolNameCollisionPolicy,
+  ToolNotFoundBehavior,
+  ToolErrorKind,
   ReasoningItemIdPolicy,
   RunErrorData,
   RunErrorHandler,
@@ -171,6 +221,7 @@ export { RunState } from './runState';
 export type { TracingConfig } from './tracing';
 export {
   HostedTool,
+  attachClientToolSearchExecutor,
   ComputerTool,
   computerTool,
   ShellTool,
@@ -185,12 +236,21 @@ export {
   ToolTimeoutErrorFunction,
   Tool,
   tool,
+  toolNamespace,
   invokeFunctionTool,
+  getClientToolSearchExecutor,
+  getToolSearchRuntimeToolKey,
   ToolExecuteArgument,
   ToolEnabledFunction,
   ToolOptionsWithGuardrails,
+  ToolAllowedCaller,
+  ToolAllowedCallers,
 } from './tool';
+export type { StandardSchemaWithJSON } from './utils/standardSchema';
 export type {
+  ClientToolSearchExecutor,
+  ClientToolSearchExecutorArgs,
+  ClientToolSearchExecutorResult,
   ComputerOnSafetyCheckFunction,
   ComputerSafetyCheck,
   ComputerSafetyCheckResult,
@@ -209,7 +269,16 @@ export type {
   ShellToolContainerNetworkPolicyDisabled,
   ShellToolContainerNetworkPolicyDomainSecret,
   ToolInputParameters,
+  ToolOutputSchema,
   ToolOptions,
+  ToolNamespaceOptions,
+  ToolOutputCustomData,
+  FunctionToolCustomDataContext,
+  FunctionToolCustomDataExtractor,
+  ComputerToolCustomDataContext,
+  ComputerToolCustomDataExtractor,
+  ApplyPatchToolCustomDataContext,
+  ApplyPatchToolCustomDataExtractor,
 } from './tool';
 export type {
   ToolOutputText,
@@ -236,10 +305,18 @@ export type {
   ShellCallResultItem,
   ApplyPatchCallItem,
   ApplyPatchCallResultItem,
+  ProgramCallItem,
+  ProgramCallResultItem,
+  ToolCaller,
   FunctionCallItem,
   FunctionCallResultItem,
   JsonSchemaDefinition,
   ReasoningItem,
+  ToolReference,
+  ToolSearchOutputTool,
+  ToolSearchCallArguments,
+  ToolSearchCallItem,
+  ToolSearchOutputItem,
   ResponseStreamEvent,
   SystemMessageItem,
   TextOutput,
@@ -253,14 +330,33 @@ export type {
   StreamEventGenericItem,
 } from './types';
 export { RequestUsage, Usage } from './usage';
+export type { TokenDetails } from './types/protocol';
+export type { RequestUsageInput, UsageInput } from './usage';
 export type {
   Session,
+  RunContextAwareSession,
   SessionInputCallback,
+  SessionHistoryMutation,
+  SessionHistoryRewriteArgs,
+  SessionHistoryRewriteAwareSession,
+  SessionHistoryAppendItemsTransaction,
+  SessionHistoryReplaceSuffixTransaction,
+  SessionHistoryTransaction,
+  SessionHistoryTransactionArgs,
+  SessionHistoryTransactionAwareSession,
   OpenAIResponsesCompactionArgs,
   OpenAIResponsesCompactionAwareSession,
+  OpenAIResponsesCompactionOwnershipAwareSession,
   OpenAIResponsesCompactionResult,
 } from './memory/session';
-export { isOpenAIResponsesCompactionAwareSession } from './memory/session';
+export {
+  isOpenAIResponsesCompactionAwareSession,
+  isOpenAIResponsesCompactionOwnershipAwareSession,
+  isRunContextAwareSession,
+  isSessionHistoryRewriteAwareSession,
+  isSessionHistoryTransactionAwareSession,
+} from './memory/session';
+export { applySessionHistoryMutations } from './memory/historyMutations';
 export { MemorySession } from './memory/memorySession';
 
 /**

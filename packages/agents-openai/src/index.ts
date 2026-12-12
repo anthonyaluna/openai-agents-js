@@ -1,4 +1,5 @@
-export { OpenAIProvider } from './openaiProvider';
+export { OpenAIProvider, type OpenAIProviderOptions } from './openaiProvider';
+export type { OpenAIClient } from './openaiClient';
 export {
   withResponsesWebSocketSession,
   type ResponsesWebSocketSession,
@@ -7,9 +8,25 @@ export {
 export {
   OpenAIResponsesModel,
   OpenAIResponsesWSModel,
+  type OpenAIResponsesWebSocketOptions,
 } from './openaiResponsesModel';
-export { OpenAIChatCompletionsModel } from './openaiChatCompletionsModel';
 export {
+  OpenAIChatCompletionsModel,
+  type OpenAIChatCompletionsModelOptions,
+} from './openaiChatCompletionsModel';
+export {
+  isOpenAIResponsesRawModelStreamEvent,
+  isOpenAIChatCompletionsRawModelStreamEvent,
+  OPENAI_RESPONSES_RAW_MODEL_EVENT_SOURCE,
+  OPENAI_CHAT_COMPLETIONS_RAW_MODEL_EVENT_SOURCE,
+} from './rawModelEvents';
+export type {
+  OpenAIRawModelEventSource,
+  OpenAIResponsesRawModelStreamEvent,
+  OpenAIChatCompletionsRawModelStreamEvent,
+} from './rawModelEvents';
+export {
+  getDefaultOpenAIClient,
   setDefaultOpenAIClient,
   setOpenAIAPI,
   setOpenAIResponsesTransport,
@@ -25,8 +42,11 @@ export {
   webSearchTool,
   fileSearchTool,
   codeInterpreterTool,
+  programmaticToolCallingTool,
+  toolSearchTool,
   imageGenerationTool,
 } from './tools';
+export type { ProgrammaticToolCallingTool, ToolSearchTool } from './tools';
 export {
   OpenAIConversationsSession,
   startOpenAIConversationsSession,

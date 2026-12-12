@@ -2,13 +2,21 @@ import { Agent } from '../agent';
 import { RunItem, RunToolApprovalItem, RunToolCallItem } from '../items';
 import { RunState } from '../runState';
 import { FunctionToolResult } from '../tool';
+import {
+  getHostedMcpApprovalRequestIdentity,
+  getHostedMcpApprovalRequestKey,
+} from '../toolIdentity';
 import * as ProviderData from '../types/providerData';
 import * as protocol from '../types/protocol';
 import type { ToolRunMCPApprovalRequest } from './types';
+import { getHostedMcpApprovalToolName } from '../toolInvocation';
 
 type ResolveApproval = (
   rawItem: protocol.HostedToolCallItem,
 ) => boolean | undefined;
+type ResolveRejectionMessage = (
+  rawItem: protocol.HostedToolCallItem,
+) => string | undefined;
 
 type HandleHostedMcpApprovalsParams<TContext> = {
   requests: ToolRunMCPApprovalRequest[];
@@ -17,11 +25,12 @@ type HandleHostedMcpApprovalsParams<TContext> = {
   functionResults: FunctionToolResult<TContext>[];
   appendIfNew: (item: RunItem) => void;
   resolveApproval?: ResolveApproval;
+  resolveRejectionMessage?: ResolveRejectionMessage;
 };
 
 export type HandleHostedMcpApprovalsResult = {
   pendingApprovals: Set<RunToolApprovalItem>;
-  pendingApprovalIds: Set<string>;
+  pendingApprovalKeys: Set<string>;
 };
 
 /**
@@ -35,9 +44,10 @@ export async function handleHostedMcpApprovals<TContext>({
   functionResults,
   appendIfNew,
   resolveApproval,
+  resolveRejectionMessage,
 }: HandleHostedMcpApprovalsParams<TContext>): Promise<HandleHostedMcpApprovalsResult> {
   const pendingApprovals = new Set<RunToolApprovalItem>();
-  const pendingApprovalIds = new Set<string>();
+  const pendingApprovalKeys = new Set<string>();
 
   for (const approvalRequest of requests) {
     const rawItem = approvalRequest.requestItem.rawItem;
@@ -46,25 +56,66 @@ export async function handleHostedMcpApprovals<TContext>({
     }
 
     const providerData = rawItem.providerData as
-      | ProviderData.HostedMCPApprovalRequest
-      | undefined;
+      ProviderData.HostedMCPApprovalRequest | undefined;
     if (!providerData) {
       continue;
     }
 
     const toolData = approvalRequest.mcpTool.providerData as
-      | ProviderData.HostedMCPTool<TContext>
-      | undefined;
-    const approvalRequestId = rawItem.id ?? providerData.id;
+      ProviderData.HostedMCPTool<TContext> | undefined;
+    const approvalIdentity = getHostedMcpApprovalRequestIdentity(rawItem);
+    const approvalRequestId = approvalIdentity?.requestId;
 
-    if (toolData?.on_approval) {
+    const approvalDecision =
+      typeof resolveApproval === 'function'
+        ? resolveApproval(rawItem)
+        : undefined;
+
+    if (typeof approvalDecision !== 'undefined' && approvalRequestId) {
+      const rejectionReason =
+        approvalDecision === false
+          ? typeof resolveRejectionMessage === 'function'
+            ? resolveRejectionMessage(rawItem)
+            : state._context._getToolInvocationRejectionMessage(
+                agent,
+                getHostedMcpApprovalToolName(rawItem.name, rawItem),
+                rawItem,
+              )
+          : undefined;
+      const approvalResponseData: ProviderData.HostedMCPApprovalResponse = {
+        approve: approvalDecision,
+        approval_request_id: approvalRequestId,
+        reason: rejectionReason,
+      };
+      appendIfNew(
+        new RunToolCallItem(
+          {
+            type: 'hosted_tool_call',
+            name: 'mcp_approval_response',
+            providerData: approvalResponseData,
+            ...(rawItem.caller ? { caller: rawItem.caller } : {}),
+          },
+          agent as Agent<unknown, 'text'>,
+        ),
+      );
+      continue;
+    }
+
+    if (toolData?.on_approval && approvalRequestId) {
       const approvalResult = await toolData.on_approval(
         state._context,
         approvalRequest.requestItem,
       );
+      if (approvalResult.approve) {
+        state.approve(approvalRequest.requestItem);
+      } else {
+        state.reject(approvalRequest.requestItem, {
+          message: approvalResult.reason,
+        });
+      }
       const approvalResponseData: ProviderData.HostedMCPApprovalResponse = {
         approve: approvalResult.approve,
-        approval_request_id: approvalRequestId ?? providerData.id,
+        approval_request_id: approvalRequestId,
         reason: approvalResult.reason,
       };
       appendIfNew(
@@ -73,29 +124,7 @@ export async function handleHostedMcpApprovals<TContext>({
             type: 'hosted_tool_call',
             name: 'mcp_approval_response',
             providerData: approvalResponseData,
-          },
-          agent as Agent<unknown, 'text'>,
-        ),
-      );
-      continue;
-    }
-
-    const approvalDecision =
-      typeof resolveApproval === 'function'
-        ? resolveApproval(rawItem)
-        : undefined;
-    if (typeof approvalDecision !== 'undefined' && approvalRequestId) {
-      const approvalResponseData: ProviderData.HostedMCPApprovalResponse = {
-        approve: approvalDecision,
-        approval_request_id: approvalRequestId,
-        reason: undefined,
-      };
-      appendIfNew(
-        new RunToolCallItem(
-          {
-            type: 'hosted_tool_call',
-            name: 'mcp_approval_response',
-            providerData: approvalResponseData,
+            ...(rawItem.caller ? { caller: rawItem.caller } : {}),
           },
           agent as Agent<unknown, 'text'>,
         ),
@@ -111,10 +140,13 @@ export async function handleHostedMcpApprovals<TContext>({
     appendIfNew(approvalRequest.requestItem);
 
     pendingApprovals.add(approvalRequest.requestItem);
-    if (approvalRequestId) {
-      pendingApprovalIds.add(approvalRequestId);
+    const approvalRequestKey = approvalIdentity
+      ? getHostedMcpApprovalRequestKey(approvalIdentity)
+      : undefined;
+    if (approvalRequestKey) {
+      pendingApprovalKeys.add(approvalRequestKey);
     }
   }
 
-  return { pendingApprovals, pendingApprovalIds };
+  return { pendingApprovals, pendingApprovalKeys };
 }

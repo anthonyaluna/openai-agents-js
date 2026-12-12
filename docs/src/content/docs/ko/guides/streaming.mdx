@@ -1,6 +1,51 @@
 ---
 title: 스트리밍
 description: Stream agent output in real time using the Runner
+canonicalHeadingIds:
+  - depth: 2
+    id: 'enabling-streaming'
+    aliases:
+      - '스트리밍-활성화'
+  - depth: 3
+    id: 'get-the-text-output'
+    aliases:
+      - '텍스트-출력-가져오기'
+  - depth: 3
+    id: 'listen-to-all-events'
+    aliases:
+      - '모든-이벤트-수신'
+  - depth: 3
+    id: 'responses-websocket-transport-optional'
+    aliases:
+      - 'responses-websocket-전송-방식선택-사항'
+  - depth: 2
+    id: 'event-types'
+    aliases:
+      - '이벤트-유형'
+  - depth: 3
+    id: 'raw_model_stream_event'
+    aliases: []
+  - depth: 3
+    id: 'run_item_stream_event'
+    aliases: []
+  - depth: 3
+    id: 'agent_updated_stream_event'
+    aliases: []
+  - depth: 2
+    id: 'human-in-the-loop-while-streaming'
+    aliases:
+      - '스트리밍-중-휴먼인더루프-hitl'
+      - '스트리밍-중-휴먼-인-더-루프-hitl'
+  - depth: 2
+    id: 'stop-a-stream-and-continue-the-same-turn'
+    aliases:
+      - '스트림-중지-및-동일-턴-계속-진행'
+      - '스트림-중지-및-동일-턴-계속-실행'
+      - '스트림-중지-및-동일한-턴-이어서-실행'
+  - depth: 2
+    id: 'tips'
+    aliases:
+      - '팁'
 ---
 
 import { Code } from '@astrojs/starlight/components';
@@ -9,73 +54,66 @@ import nodeTextStreamExample from '../../../../../../examples/docs/streaming/nod
 import handleAllEventsExample from '../../../../../../examples/docs/streaming/handleAllEvents.ts?raw';
 import streamedHITLExample from '../../../../../../examples/docs/streaming/streamedHITL.ts?raw';
 import runRawModelStreamEventExample from '../../../../../../examples/docs/streaming/runRawModelStreamEvent.ts?raw';
+import openaiResponsesRawModelStreamEventExample from '../../../../../../examples/docs/streaming/openaiResponsesRawModelStreamEvent.ts?raw';
 import runItemStreamEventExample from '../../../../../../examples/docs/streaming/runItemStreamEvent.ts?raw';
 import runAgentUpdatedStreamEventExample from '../../../../../../examples/docs/streaming/runAgentUpdatedStreamEvent.ts?raw';
 
-Agents SDK 는 모델과 기타 실행 단계의 출력을 점진적으로 전달할 수 있습니다. 스트리밍을 사용하면 UI 의 응답성을 유지하고, 전체 최종 결과를 기다리지 않고도 사용자에게 업데이트할 수 있습니다.
+Agents SDK는 모델과 기타 실행 단계의 출력을 점진적으로 전달할 수 있습니다. 스트리밍을 사용하면 전체 최종 결과를 기다리지 않고 사용자에게 업데이트를 제공하여 UI의 응답성을 유지할 수 있습니다.
 
 ## 스트리밍 활성화
 
-`Runner.run()` 에 `{ stream: true }` 옵션을 전달하면 전체 결과 대신 스트리밍 객체를 얻을 수 있습니다:
+`Runner.run()`에 `{ stream: true }` 옵션을 전달하면 전체 결과 대신 스트리밍 객체를 얻을 수 있습니다:
 
-<Code
-  lang="typescript"
-  code={basicStreamingExample}
-  title="Enabling streaming"
-/>
+<Code lang="typescript" code={basicStreamingExample} title="스트리밍 활성화" />
 
-스트리밍이 활성화되면 반환된 `stream` 은 `AsyncIterable` 인터페이스를 구현합니다. 각 yield 이벤트는 실행 중 어떤 일이 발생했는지를 설명하는 객체입니다. 스트림은 세 가지 이벤트 타입 중 하나를 내보내며, 각각 에이전트 실행의 서로 다른 부분을 설명합니다.
-대부분의 애플리케이션은 모델의 텍스트만 필요하므로, 스트림은 이를 위한 헬퍼를 제공합니다.
+스트리밍이 활성화되면 반환되는 `stream`은 `AsyncIterable` 인터페이스를 구현합니다. 전달되는 각 이벤트는 실행 중 발생한 일을 설명하는 객체입니다. 스트림은 에이전트 실행의 서로 다른 부분을 설명하는 세 가지 이벤트 유형 중 하나를 전달합니다. 하지만 대부분의 애플리케이션에는 모델의 텍스트만 필요하므로, 스트림은 이를 위한 헬퍼를 제공합니다.
 
-### 텍스트 출력 수신
+### 텍스트 출력 가져오기
 
-`stream.toTextStream()` 을 호출해 출력된 텍스트의 스트림을 얻습니다.
-`compatibleWithNodeStreams` 가 `true` 이면 반환값은 일반적인 Node.js `Readable` 입니다. 이를 `process.stdout` 또는 다른 대상에 바로 파이프할 수 있습니다.
+`stream.toTextStream()`을 호출하면 생성된 텍스트의 스트림을 얻을 수 있습니다. `compatibleWithNodeStreams`가 `true`이면 반환값은 일반적인 Node.js `Readable`입니다. 이를 `process.stdout`이나 다른 대상으로 직접 파이프할 수 있습니다.
 
 <Code
   lang="typescript"
   code={nodeTextStreamExample}
-  title="Logging out the text as it arrives"
+  title="텍스트가 도착하는 대로 로그 출력"
   meta={`{13-17}`}
 />
 
-`stream.completed` 프라미스는 실행과 모든 대기 중인 콜백이 완료되면 resolve 됩니다. 더 이상 출력이 없음을 보장하려면 항상 이를 await 하세요. 여기에는 마지막 텍스트 토큰이 도착한 뒤 완료되는 세션 영속화나 히스토리 컴팩션 훅 같은 후처리 작업도 포함됩니다.
+마지막 토큰이 도착한 후에도 항상 `stream.completed`를 await해야 합니다. SDK가 아직 세션을 저장하거나 기록을 압축하고 있을 수 있습니다. 둘 중 어느 단계에서든 실패하면 `stream.completed`가 거부될 수 있습니다.
 
-`toTextStream()` 은 어시스턴트 텍스트만 내보냅니다. 도구 호출, 핸드오프, 승인, 기타 런타임 이벤트는 전체 이벤트 스트림에서 확인할 수 있습니다.
+`toTextStream()`은 어시스턴트 텍스트만 내보냅니다. 도구 호출, 핸드오프, 승인 및 기타 런타임 이벤트는 전체 이벤트 스트림에서 확인할 수 있습니다.
 
 ### 모든 이벤트 수신
 
-`for await` 루프를 사용해 도착하는 각 이벤트를 확인할 수 있습니다.
-유용한 정보로는 저수준 모델 이벤트, 에이전트 전환, SDK 고유 실행 정보가 있습니다:
+`for await` 루프를 사용하면 각 이벤트가 도착할 때마다 확인할 수 있습니다. 하위 수준 모델 이벤트, 에이전트 전환, SDK별 실행 정보 등 유용한 정보를 얻을 수 있습니다:
 
 <Code
   lang="typescript"
   code={handleAllEventsExample}
-  title="Listening to all events"
+  title="모든 이벤트 수신"
 />
 
-일반 텍스트 스트림과 원문 이벤트 스트림을 모두 출력하는 완전한 스크립트는 [스트리밍 예제](https://github.com/openai/openai-agents-js/tree/main/examples/agent-patterns/streamed.ts)를 참고하세요.
+일반 텍스트 스트림과 원문 이벤트 스트림을 모두 출력하는 완전한 스크립트는 [스트리밍 코드 예제](https://github.com/openai/openai-agents-js/tree/main/examples/agent-patterns/streamed.ts)를 참고하세요.
 
-### Responses WebSocket 전송(선택 사항)
+### Responses WebSocket 전송 방식(선택 사항)
 
-이 페이지의 스트리밍 API 는 OpenAI Responses WebSocket 전송에서도 동작합니다.
+이 페이지의 스트리밍 API는 OpenAI Responses WebSocket 전송 방식에서도 작동합니다.
 
-전역으로 `setOpenAIResponsesTransport('websocket')` 을 설정하거나, `useResponsesWebSocket: true` 를 사용한 자체 `OpenAIProvider` 를 사용할 수 있습니다.
+`setOpenAIResponsesTransport('websocket')`으로 전역에서 활성화하거나, `useResponsesWebSocket: true`로 설정한 자체 `OpenAIProvider`를 사용하세요.
 
-WebSocket 으로 스트리밍하기 위해 `withResponsesWebSocketSession(...)` 이나 커스텀 `OpenAIProvider` 가 반드시 필요한 것은 아닙니다. 실행 간 재연결이 허용된다면 전송을 활성화한 뒤에도 `run()` / `Runner.run(..., { stream: true })` 는 계속 동작합니다.
+WebSocket으로 스트리밍하는 것만으로는 `withResponsesWebSocketSession(...)`이나 사용자 정의 `OpenAIProvider`가 필요하지 않습니다. 실행 사이에 다시 연결해도 괜찮다면, 전송 방식을 활성화한 후에도 `run()` / `Runner.run(..., { stream: true })`를 그대로 사용할 수 있습니다.
 
-연결 재사용과 provider 생명주기를 더 명시적으로 제어하고 싶다면 `withResponsesWebSocketSession(...)` 또는 커스텀 `OpenAIProvider` / `Runner` 를 사용하세요.
+연결을 재사용하고 프로바이더 수명 주기를 더 명시적으로 제어하려면 `withResponsesWebSocketSession(...)`이나 사용자 정의 `OpenAIProvider` / `Runner`를 사용하세요.
 
-`previousResponseId` 를 사용한 이어서 실행은 HTTP 전송과 동일한 의미 체계를 사용합니다. 차이는 전송 방식과 연결 생명주기뿐입니다.
+`previousResponseId`를 사용한 이어서 실행은 HTTP 전송 방식과 동일한 의미 체계를 따릅니다. 차이는 전송 방식과 연결 수명 주기뿐입니다.
 
-provider 를 직접 구성한다면 종료 시 `await provider.close()` 를 호출해야 합니다.
-WebSocket 기반 모델 래퍼는 기본적으로 재사용을 위해 캐시되며, provider 를 닫으면 해당 연결이 해제됩니다. `withResponsesWebSocketSession(...)` 은 동일한 재사용을 제공하면서 정리를 단일 콜백 범위로 자동 처리합니다.
+프로바이더를 직접 구성한다면 종료할 때 반드시 `await provider.close()`를 호출하세요. WebSocket 기반 모델 래퍼는 기본적으로 재사용을 위해 캐시되며, 프로바이더를 닫으면 해당 연결이 해제됩니다. `withResponsesWebSocketSession(...)`은 동일한 재사용 기능을 제공하면서 단일 콜백 범위에서 자동으로 정리합니다.
 
-스트리밍, 도구 호출, 승인, `previousResponseId` 를 포함한 전체 예제는 [`examples/basic/stream-ws.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/basic/stream-ws.ts)를 참고하세요.
+스트리밍, 도구 호출, 승인 및 `previousResponseId`를 포함하는 완전한 코드 예제는 [`examples/basic/stream-ws.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/basic/stream-ws.ts)를 참고하세요.
 
 ## 이벤트 유형
 
-스트림은 서로 다른 세 가지 이벤트 유형을 내보냅니다:
+스트림은 세 가지 유형의 이벤트를 전달합니다:
 
 ### raw_model_stream_event
 
@@ -97,6 +135,27 @@ WebSocket 기반 모델 래퍼는 기본적으로 재사용을 위해 캐시되�
 }
 ```
 
+OpenAI 프로바이더를 사용하는 경우, `@openai/agents-openai`와 `@openai/agents`는 모두 `agents-core`의 범용 `RunRawModelStreamEvent` 계약을 변경하지 않고 OpenAI 원문 페이로드의 타입을 좁히는 헬퍼를 내보냅니다.
+
+<Code
+  lang="typescript"
+  code={openaiResponsesRawModelStreamEventExample}
+  title="OpenAI 원문 모델 이벤트의 타입 좁히기"
+/>
+
+전송 방식에 구애받지 않는 스트리밍 코드만 필요하다면, 여전히 `event.type === 'raw_model_stream_event'`를 확인하는 것으로 충분합니다.
+
+OpenAI 모델을 사용하면서 수동 타입 캐스팅 없이 프로바이더별 페이로드를 확인하고 싶다면, SDK가 내보내는 타입 좁히기 헬퍼도 사용할 수 있습니다:
+
+- Responses 원문 이벤트용 `isOpenAIResponsesRawModelStreamEvent(event)`
+- Chat Completions 청크용 `isOpenAIChatCompletionsRawModelStreamEvent(event)`
+
+이러한 OpenAI 모델 이벤트에서는 `RunRawModelStreamEvent.source`도 `'openai-responses'` 또는 `'openai-chat-completions'`로 설정됩니다.
+
+이는 TypeScript가 기반 이벤트의 구조를 인식하도록 유지하면서 `response.reasoning_summary_text.delta`, `response.output_item.done` 또는 MCP 인수 델타와 같은 Responses 전용 이벤트를 확인할 때 특히 유용합니다.
+
+더 자세한 OpenAI 전용 스트리밍 패턴은 [`examples/basic/stream-ws.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/basic/stream-ws.ts), [`examples/tools/code-interpreter.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/tools/code-interpreter.ts), [`examples/connectors/index.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/connectors)를 참고하세요.
+
 ### run_item_stream_event
 
 <Code
@@ -105,17 +164,21 @@ WebSocket 기반 모델 래퍼는 기본적으로 재사용을 위해 캐시되�
   title="RunItemStreamEvent"
 />
 
-`name` 은 어떤 종류의 항목이 생성되었는지 식별합니다:
+`name`은 생성된 항목의 종류를 나타냅니다:
 
-| `name`                    | 의미                                                  |
-| ------------------------- | ----------------------------------------------------- |
-| `message_output_created`  | 메시지 출력 항목이 생성되었습니다                     |
-| `handoff_requested`       | 모델이 핸드오프를 요청했습니다                        |
-| `handoff_occurred`        | 런타임이 다른 에이전트로의 핸드오프를 완료했습니다    |
-| `tool_called`             | 도구 호출 항목이 출력되었습니다                       |
-| `tool_output`             | 도구 결과 항목이 출력되었습니다                       |
-| `reasoning_item_created`  | 추론 항목이 출력되었습니다                            |
-| `tool_approval_requested` | 도구 호출이 사람 승인 대기 상태로 일시 중지되었습니다 |
+| `name` | 의미 |
+| --- | --- |
+| `message_output_created` | 메시지 출력 항목이 생성되었습니다. |
+| `handoff_requested` | 모델이 핸드오프를 요청했습니다. |
+| `handoff_occurred` | 런타임이 다른 에이전트로의 핸드오프를 완료했습니다. |
+| `tool_search_called` | `tool_search_call` 항목이 내보내졌습니다. |
+| `tool_search_output_created` | 로드된 도구 정의를 포함하는 `tool_search_output` 항목이 내보내졌습니다. |
+| `tool_called` | 도구 호출 항목이 내보내졌습니다. |
+| `tool_output` | 도구 결과 항목이 내보내졌습니다. |
+| `reasoning_item_created` | 추론 항목이 내보내졌습니다. |
+| `tool_approval_requested` | 사람의 승인을 받기 위해 도구 호출이 일시 중지되었습니다. |
+
+`tool_search_*` 이벤트는 실행 중 `toolSearchTool()`을 사용해 지연 로딩 도구를 로드하는 Responses 실행에서만 나타납니다.
 
 핸드오프 페이로드 예시:
 
@@ -153,21 +216,32 @@ WebSocket 기반 모델 래퍼는 기본적으로 재사용을 위해 캐시되�
 
 ## 스트리밍 중 휴먼 인 더 루프 (HITL)
 
-스트리밍은 실행을 일시 중지하는 핸드오프와 호환됩니다(예: 도구에 승인이 필요한 경우). `stream` 객체의 `interruptions` 필드는 대기 중인 승인을 노출하며, 각 항목에 대해 `state.approve()` 또는 `state.reject()` 를 호출해 실행을 계속할 수 있습니다.
-스트림이 일시 중지되면 `stream.completed` 가 resolve 되고, `stream.interruptions` 에 처리할 승인 목록이 들어 있습니다. 이후 `{ stream: true }` 로 다시 실행하면 스트리밍 출력이 재개됩니다.
+스트리밍은 실행을 일시 중지하는 핸드오프와 호환됩니다(예: 도구에 승인이 필요한 경우). 스트림 객체의 `interruptions` 필드는 대기 중인 승인 요청을 노출하며, 각 요청에 대해 `state.approve()` 또는 `state.reject()`를 호출하여 실행을 계속할 수 있습니다. 스트림이 일시 중지되면 `stream.completed`가 이행되고, `stream.interruptions`에는 처리해야 할 승인 요청이 포함됩니다. `{ stream: true }`로 다시 실행하면 스트리밍 출력이 재개됩니다.
 
 <Code
   lang="typescript"
   code={streamedHITLExample}
-  title="Handling human approval while streaming"
+  title="스트리밍 중 사람의 승인 처리"
 />
 
-사용자와 상호작용하는 더 완전한 예제는 [`human-in-the-loop-stream.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/agent-patterns/human-in-the-loop-stream.ts)입니다.
+사용자와 상호 작용하는 더 자세한 코드 예제는 [`human-in-the-loop-stream.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/agent-patterns/human-in-the-loop-stream.ts)입니다.
+
+## 스트림 중지 및 동일한 턴 이어서 실행
+
+실행을 중지하려면 `run()`에 전달한 `signal`을 중단하거나 `stream.toStream()`에서 얻은 리더를 취소하세요. SDK가 정리를 마칠 수 있도록 `stream.completed`를 await하세요. 취소 후에는 `stream.cancelled`가 `true`이며, `stream.finalOutput`은 `undefined`일 수 있습니다.
+
+첫 번째 모델 이벤트가 발생하기 전에 OpenAI 요청을 중단하면, `stream.completed`가 `openai` 패키지의 `APIUserAbortError`로 거부될 수 있습니다. `run()`을 호출할 때 신호가 이미 중단된 경우에도 이 문제가 발생할 수 있습니다. 시간 초과도 같은 오류를 일으킬 수 있습니다. 앱에 중지 버튼이 있다면, 사용자 취소로 처리하기 전에 해당 버튼이 중단을 유발했는지 확인하세요. 그 외의 오류는 다시 던지세요.
+
+취소 후 `stream.completed`가 이행되면 완료되지 않은 턴을 계속할 수 있습니다. 초기에 `APIUserAbortError`가 발생한 후에는 재개가 또 다른 턴으로 계산될 수 있습니다. `maxTurns: 1`인 경우, 러너가 다음 요청을 보내기 전에 `MaxTurnsExceededError`를 던질 수 있습니다.
+
+재개하기 전에 부수 효과가 있는지 확인하세요. 서버가 첫 번째 요청을 이미 받았을 수 있으며, 재개하면 또 다른 요청을 보낼 수 있습니다.
+
+재개하려면 동일한 에이전트와 함께 `stream.state`를 `run()`에 전달하고, `session`을 사용한다면 동일한 `session`도 전달하세요. 사용자 메시지를 다시 추가하지 마세요. 상태에는 기존 `conversationId` 또는 `previousResponseId`가 유지됩니다.
 
 ## 팁
 
-- 종료 전에 `stream.completed` 를 기다려 모든 출력이 플러시되었는지 확인하세요
-- 초기 `{ stream: true }` 옵션은 해당 호출에만 적용됩니다. `RunState` 로 다시 실행하는 경우 옵션을 다시 지정해야 합니다
-- 애플리케이션이 텍스트 결과만 필요하다면 개별 이벤트 객체를 다루지 않도록 `toTextStream()` 사용을 권장합니다
+- 모든 출력이 플러시되도록 종료 전에 반드시 `stream.completed`를 기다리세요.
+- 최초의 `{ stream: true }` 옵션은 해당 옵션을 전달한 호출에만 적용됩니다. `RunState`로 다시 실행하는 경우 옵션을 다시 지정해야 합니다.
+- 애플리케이션에 텍스트 결과만 필요하다면 개별 이벤트 객체를 처리할 필요가 없도록 `toTextStream()`을 사용하는 것이 좋습니다.
 
-스트리밍과 이벤트 시스템을 사용하면, 사용자에게 점진적 업데이트가 유익한 채팅 인터페이스, 터미널 애플리케이션 또는 그 외 어떤 환경에도 에이전트를 통합할 수 있습니다.
+스트리밍과 이벤트 시스템을 사용하면 채팅 인터페이스, 터미널 애플리케이션 또는 점진적인 업데이트가 사용자에게 도움이 되는 모든 환경에 에이전트를 통합할 수 있습니다.

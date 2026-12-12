@@ -12,7 +12,7 @@
  * - `OPENAI_API_KEY`.
  *
  * Optional environment variables:
- * - `OPENAI_MODEL` (defaults to `gpt-5.2-codex`).
+ * - `OPENAI_MODEL` (defaults to `gpt-6.2-sol`).
  * - `OPENAI_BASE_URL`.
  * - `OPENAI_WEBSOCKET_BASE_URL`.
  * - `EXAMPLES_INTERACTIVE_MODE=auto` (auto-approve HITL prompts for scripted runs).
@@ -22,6 +22,7 @@ import readline from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import {
   Agent,
+  isOpenAIResponsesRawModelStreamEvent,
   Runner,
   tool,
   withResponsesWebSocketSession,
@@ -132,18 +133,14 @@ async function runStreamedTurn(
     let printedOutput = false;
 
     for await (const event of streamedResult.toStream()) {
-      if (event.type === 'raw_model_stream_event') {
-        if (event.data.type !== 'model') {
-          continue;
-        }
-
-        const raw = event.data.event as { type?: string; delta?: string };
+      if (isOpenAIResponsesRawModelStreamEvent(event)) {
+        const raw = event.data.event;
         if (raw.type === 'response.reasoning_summary_text.delta') {
           if (!printedReasoning) {
             console.log('Reasoning:');
             printedReasoning = true;
           }
-          process.stdout.write(raw.delta ?? '');
+          process.stdout.write(raw.delta);
         } else if (raw.type === 'response.output_text.delta') {
           if (printedReasoning && !printedOutput) {
             process.stdout.write('\n\n');
@@ -152,7 +149,7 @@ async function runStreamedTurn(
             console.log('Assistant:');
             printedOutput = true;
           }
-          process.stdout.write(raw.delta ?? '');
+          process.stdout.write(raw.delta);
         }
         continue;
       }
@@ -213,14 +210,14 @@ async function runStreamedTurn(
 }
 
 async function main() {
-  const model = process.env.OPENAI_MODEL ?? 'gpt-5.2-codex';
+  const model = process.env.OPENAI_MODEL ?? 'gpt-6.2-sol';
 
   const policyAgent = new Agent({
     name: 'RefundPolicySpecialist',
     instructions:
       'You are a refund policy specialist. Orders delivered within 7 days are eligible for a full refund. Older delivered orders are not. Return a short answer with eligibility and a one-line reason.',
     model,
-    modelSettings: { maxTokens: 120 },
+    modelSettings: { maxTokens: 1024 },
   });
 
   const supportAgent = new Agent({
@@ -229,7 +226,7 @@ async function main() {
       'You are a support agent. For refund requests: 1) call lookup_order, 2) call refund_policy_specialist, 3) if the user asked to proceed and the order is eligible, call submit_refund. When asked only for the refund ticket, return only the ticket token (for example RF-1001).',
     model,
     modelSettings: {
-      maxTokens: 240,
+      maxTokens: 2048,
       reasoning: { effort: 'medium', summary: 'detailed' },
     },
     tools: [

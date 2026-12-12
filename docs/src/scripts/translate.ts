@@ -13,15 +13,17 @@
 // ----------------------------------------------------------------------------------
 
 import fs from 'fs/promises';
+import { existsSync } from 'fs';
 import path from 'path';
-import { spawnSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
+import { Agent, Runner, setDefaultOpenAIKey } from '@openai/agents';
 import {
-  Agent,
-  getDefaultModelSettings,
-  Runner,
-  setDefaultOpenAIKey,
-} from '@openai/agents';
+  preserveCanonicalHeadingIds,
+  refreshLocalizedHeadingIds,
+  validateTranslationHeadingInputs,
+  writeCanonicalHeadingCopy,
+} from './headingAnchors.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -140,7 +142,7 @@ const languages: Record<string, string> = {
   zh: 'Chinese',
   // Add more languages here
 };
-const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-5.3-codex';
+const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-6-astra';
 setDefaultOpenAIKey(process.env.OPENAI_API_KEY || '');
 const ENABLE_CODE_SNIPPET_EXCLUSION = true;
 
@@ -168,6 +170,8 @@ const doNotTranslate = [
 const engToNonEngMapping: Record<string, Record<string, string>> = {
   ja: {
     agents: 'エージェント',
+    'Session setup': 'セッションのセットアップ',
+    'Session configuration': 'セッション構成',
     'computer use': 'コンピュータ操作',
     'OAI hosted tools': 'OpenAI がホストするツール',
     'well formed data': '適切な形式のデータ',
@@ -193,7 +197,7 @@ const engToNonEngMapping: Record<string, Record<string, string>> = {
     'Hosted tool': '組み込みツール（Hosted）',
     'Hosted MCP server tools': 'リモート MCP サーバーツール',
     raw: '元',
-    'Realtime Agents': 'リアルタイムエージェント',
+    'Voice Agents': '音声エージェント',
     'Build your first agent in minutes.':
       'ほんの数分ではじめてのエージェントをつくることができます。',
     "Let's build": 'はじめる',
@@ -225,7 +229,7 @@ const engToNonEngMapping: Record<string, Record<string, string>> = {
     'Hosted tool': '托管工具',
     'Hosted MCP server tools': '远程 MCP 服务器工具',
     raw: '原始',
-    'Realtime Agents': '实时智能体',
+    'Voice Agents': '语音智能体',
     'Build your first agent in minutes.': '几分钟内构建您的第一个智能体。',
     "Let's build": '开始构建',
     Overview: '概述',
@@ -234,7 +238,7 @@ const engToNonEngMapping: Record<string, Record<string, string>> = {
   ko: {
     agents: '에이전트',
     'computer use': '컴퓨터 사용',
-    'OAI hosted tools': 'OpenAI 호스트하는 도구',
+    'OAI hosted tools': 'OpenAI가 호스팅하는 도구',
     'well formed data': '적절한 형식의 데이터',
     guardrail: '가드레일',
     handoffs: '핸드오프',
@@ -254,13 +258,14 @@ const engToNonEngMapping: Record<string, Record<string, string>> = {
     'file search': '파일 검색',
     streaming: '스트리밍',
     'system prompt': '시스템 프롬프트',
-    interruption: '인터럽션(중단 처리)',
+    interruption: '인터럽션',
+    runner: '러너',
     'TypeScript-first': 'TypeScript 우선',
     'Human in the loop': '휴먼인더루프 (HITL)',
-    'Hosted tool': '호스티드 툴',
+    'Hosted tool': '호스티드 도구',
     'Hosted MCP server tools': '호스티드 MCP 서버 도구',
     raw: '원문',
-    'Realtime Agents': '실시간 에이전트',
+    'Voice Agents': '음성 에이전트',
     'Build your first agent in minutes.':
       '단 몇 분 만에 첫 에이전트를 만들 수 있습니다',
     "Let's build": '시작하기',
@@ -269,6 +274,7 @@ const engToNonEngMapping: Record<string, Record<string, string>> = {
 
 const engToNonEngInstructions: Record<string, string[]> = {
   common: [
+    '* Preserve the scope, conditions, and strength of security and privacy warnings. Do not narrow a broad category of sensitive information to one example, such as API keys.',
     "* The term 'examples' must be code examples when the page mentions the code examples in the repo, it can be translated as either 'code examples' or 'sample code'.",
     "* The term 'primitives' can be translated as basic components.",
     "* When the terms 'instructions' and 'tools' are mentioned as API parameter names, they must be kept as is.",
@@ -280,6 +286,7 @@ const engToNonEngInstructions: Record<string, string[]> = {
     "* Don't put 。 at the end for non-sentence bullet points",
   ],
   zh: [
+    "* When 'secret' or 'secrets' refers to confidential information in general, translate it as '机密信息'. Use '密钥' only when the source specifically refers to keys, such as API keys or cryptographic keys.",
     "* The term 'result' in the Runner guide context must be translated as '运行结果' or '执行结果'",
     '* Use clear and concise Chinese expressions, avoiding overly formal or archaic language',
     '* For technical terms, prefer commonly accepted Chinese translations over literal translations',
@@ -289,6 +296,9 @@ const engToNonEngInstructions: Record<string, string[]> = {
   ko: [
     '* 공손하고 중립적인 문체(합니다/입니다체)를 일관되게 사용하세요.',
     '* 개발자를 위한 페이지이므로 보통 개발자 문서 형식으로 번역하세요',
+    "* In prose, translate 'hosted' as '호스티드' (e.g. '호스티드 도구' and '호스티드 MCP 서버'), except for 'OAI hosted tools', which follows the glossary.",
+    "* Use '인터럽션(중단 처리)' only for the first occurrence of 'interruption' in prose on each page. Use '인터럽션' for later occurrences, titles, and headings.",
+    "* In prose, use '러너' for 'runner' and '실행기' for a command executor. Preserve code identifiers such as `Runner`, `executor`, and `interruption` verbatim without adding explanations.",
     "* 'instructions', 'tools'와 같은 API 매개변수 이름과 temperature, top_p, max_tokens, presence_penalty, frequency_penalty 등은 영문 그대로 유지하세요.",
     '* 문장이 아닌 불릿 항목 끝에는 마침표를 찍지 마세요.',
   ],
@@ -296,6 +306,64 @@ const engToNonEngInstructions: Record<string, string[]> = {
 
 async function ensureDir(dir: string) {
   await fs.mkdir(dir, { recursive: true });
+}
+
+async function readExistingFile(filePath: string): Promise<string | undefined> {
+  try {
+    return await fs.readFile(filePath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+function adjustLocalizedMdxImports(content: string): string {
+  const lines = content.split('\n');
+  let inImportPreamble = true;
+
+  return lines
+    .map((line) => {
+      if (!inImportPreamble) {
+        return line;
+      }
+      if (line.trim() === '') {
+        return line;
+      }
+
+      const fromImport =
+        /^(\s*import\s+.+?\s+from\s+['"])(\.\.\/[^'"]+)(['"];?\s*)$/;
+      const sideEffectImport = /^(\s*import\s+['"])(\.\.\/[^'"]+)(['"];?\s*)$/;
+      if (fromImport.test(line)) {
+        return line.replace(fromImport, '$1../$2$3');
+      }
+      if (sideEffectImport.test(line)) {
+        return line.replace(sideEffectImport, '$1../$2$3');
+      }
+      if (/^\s*import\b/.test(line)) {
+        return line;
+      }
+
+      inImportPreamble = false;
+      return line;
+    })
+    .join('\n');
+}
+
+function localizeSiteLinks(content: string, langCode: string): string {
+  return content.replace(
+    /\/openai-agents-js\/(guides|extensions)(?=[/#)])/g,
+    `/openai-agents-js/${langCode}/$1`,
+  );
+}
+
+function normalizeTypography(content: string): string {
+  return content
+    .replaceAll('\u2026', '...')
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replaceAll('\\/>', '/>');
 }
 
 function buildInstructionsForTitle(
@@ -565,12 +633,14 @@ async function callAgent(
   instructions: string,
   model: string = OPENAI_MODEL,
 ): Promise<string> {
-  const modelSettings = getDefaultModelSettings(model);
   const agent = new Agent({
     name: 'translator',
     instructions,
     model,
-    modelSettings,
+    modelSettings: {
+      reasoning: { effort: 'high' },
+      text: { verbosity: 'medium' },
+    },
   });
   const result = await runner.run(agent, content);
   const output = result.finalOutput;
@@ -630,15 +700,21 @@ function chunkMarkdown(content: string): {
   return { chunks, codeBlocks };
 }
 
-async function translateFile(
+export async function translateFile(
   filePath: string,
   targetPath: string,
   langCode: string,
 ): Promise<void> {
-  // Load sidebar translations for this language
+  const content = await fs.readFile(filePath, 'utf8');
+  const previousLocalizedMarkdown = await readExistingFile(targetPath);
+  await validateTranslationHeadingInputs(
+    content,
+    previousLocalizedMarkdown,
+    path.relative(REPO_ROOT, targetPath),
+  );
+  // Load sidebar translations only after validating the known inputs.
   const sidebarMap = await extractSidebarTranslations(langCode);
   console.log(`Translating ${filePath} into a different language: ${langCode}`);
-  const content = await fs.readFile(filePath, 'utf8');
 
   // Streamlined frontmatter extraction
   const lines = content.split('\n');
@@ -671,7 +747,7 @@ async function translateFile(
         langCode,
       );
       translatedTitle = sanitizeTitle(
-        await callAgent(titleValue, instructions, 'gpt-4.1'),
+        await callAgent(titleValue, instructions, 'gpt-5.4-mini'),
       );
     }
     // Remove markdown heading if present as the first non-empty line after frontmatter
@@ -694,20 +770,15 @@ async function translateFile(
     ].join('\n');
     mainContent = contentLines.join('\n');
 
-    // ### last modification ###
-    // Adjust the relative code snippet reference path
-    mainContent = mainContent.replaceAll(
-      '../../../../examples',
-      '../../../../../examples',
-    );
-    mainContent = mainContent.replaceAll(
-      '../../components',
-      '../../../components',
-    );
+    mainContent = adjustLocalizedMdxImports(mainContent);
   } else {
     // If not matching, keep original English content
-    await ensureDir(path.dirname(targetPath));
-    await fs.writeFile(targetPath, content, 'utf8');
+    await writeCanonicalHeadingCopy(
+      content,
+      targetPath,
+      path.relative(REPO_ROOT, targetPath),
+      previousLocalizedMarkdown,
+    );
     return;
   }
 
@@ -733,46 +804,25 @@ async function translateFile(
   // Remove any duplicate or stray description: lines outside of the frontmatter
   translatedText = translatedText.replace(/^description:.*$/gm, '');
   translatedText = frontmatter + '\n' + translatedText.trimStart();
+  translatedText = localizeSiteLinks(translatedText, langCode);
+  translatedText = normalizeTypography(translatedText);
+  translatedText = await preserveCanonicalHeadingIds(
+    content,
+    translatedText,
+    path.relative(REPO_ROOT, targetPath),
+    previousLocalizedMarkdown,
+  );
   await ensureDir(path.dirname(targetPath));
   await fs.writeFile(targetPath, translatedText, 'utf8');
 }
 
-function gitLastCommitTimestamp(filePath: string): number {
-  try {
-    const relativePath = path
-      .relative(REPO_ROOT, filePath)
-      .replaceAll('\\', '/');
-    const result = spawnSync(
-      'git',
-      ['-C', REPO_ROOT, 'log', '-1', '--format=%ct', '--', relativePath],
-      { encoding: 'utf8' },
-    );
-    if (result.status !== 0) {
-      return 0;
-    }
-    const output = (result.stdout || '').trim();
-    if (!output) {
-      return 0;
-    }
-    const timestamp = Number(output);
-    return Number.isFinite(timestamp) ? timestamp : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function shouldTranslateBasedOnTranslation(filePath: string): boolean {
-  const relativePath = path.relative(sourceDir, filePath);
-  const jaPath = path.join(sourceDir, 'ja', relativePath);
-  const enTimestamp = gitLastCommitTimestamp(filePath);
-  if (enTimestamp === 0) {
-    return true;
-  }
-  const jaTimestamp = gitLastCommitTimestamp(jaPath);
-  if (jaTimestamp === 0) {
-    return true;
-  }
-  return jaTimestamp < enTimestamp;
+function gitLastCommitTimestamp(directory: string, filePath: string): number {
+  return Number(
+    execFileSync('git', ['log', '-1', '--format=%ct', '--', filePath], {
+      cwd: directory,
+      encoding: 'utf8',
+    }).trim(),
+  );
 }
 
 function normalizeSourceFileArg(fileArg: string): string {
@@ -807,26 +857,71 @@ function shouldSkipFile(filePath: string): boolean {
   return false;
 }
 
-async function translateSingleSourceFile(
-  filePath: string,
-  {
-    checkTranslationOutdated = true,
-  }: { checkTranslationOutdated?: boolean } = {},
+async function addMarkdownFilesFromDir(
+  dir: string,
+  filePaths: string[],
 ): Promise<void> {
-  if (shouldSkipFile(filePath)) return;
-  if (
-    checkTranslationOutdated &&
-    !shouldTranslateBasedOnTranslation(filePath)
-  ) {
-    console.log(`Skipping ${filePath}: The translated one is up-to-date.`);
-    return;
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const entryPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await addMarkdownFilesFromDir(entryPath, filePaths);
+    } else if (
+      entry.isFile() &&
+      (entry.name.endsWith('.md') || entry.name.endsWith('.mdx'))
+    ) {
+      filePaths.push(entryPath);
+    }
   }
-  // Always compute rel as the path relative to docs/src/content/docs
-  const rel = path.relative(sourceDir, filePath);
+}
+
+export async function translateSingleSourceFile(
+  directory: string,
+  filePath: string,
+  { mode, resume }: { mode: TranslateMode; resume: boolean },
+): Promise<void> {
+  const rel = path.relative(directory, filePath);
+  const sourceTimestamp =
+    mode === 'only-changes' ? gitLastCommitTimestamp(directory, filePath) : 0;
+  const refreshPaths: string[] = [];
   for (const langCode of Object.keys(languages)) {
-    // Output should always be docs/src/content/docs/<langCode>/<rel>
-    const targetPath = path.join(sourceDir, langCode, rel);
+    const targetPath = path.join(directory, langCode, rel);
+    if (
+      resume &&
+      execFileSync(
+        'git',
+        [
+          'status',
+          '--porcelain',
+          '--untracked-files=all',
+          '--ignored',
+          '--',
+          targetPath,
+        ],
+        { cwd: directory, encoding: 'utf8' },
+      )
+    ) {
+      console.log(`Preserving local changes in ${targetPath}`);
+      continue;
+    }
+    if (
+      sourceTimestamp &&
+      gitLastCommitTimestamp(directory, targetPath) >= sourceTimestamp &&
+      existsSync(targetPath)
+    ) {
+      console.log(`Skipping translation of ${targetPath}: up-to-date.`);
+      refreshPaths.push(targetPath);
+      continue;
+    }
     await translateFile(filePath, targetPath, langCode);
+  }
+  if (refreshPaths.length) {
+    for (const changed of await refreshLocalizedHeadingIds(
+      filePath,
+      refreshPaths,
+    )) {
+      console.log(`Refreshing heading IDs in ${changed}`);
+    }
   }
 }
 
@@ -841,15 +936,21 @@ function parseModeValue(value: string): TranslateMode {
 
 function parseArgs(argv: string[]): {
   mode: TranslateMode;
+  resume: boolean;
   fileArgs: string[];
   fileListPath: string | null;
 } {
+  let resume = false;
   let mode: TranslateMode = 'only-changes';
   const fileArgs: string[] = [];
   let fileListPath: string | null = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--') {
+      continue;
+    }
+    if (arg === '--resume') {
+      resume = true;
       continue;
     }
     if (arg === '--mode') {
@@ -893,12 +994,14 @@ function parseArgs(argv: string[]): {
     }
     fileArgs.push(arg);
   }
-  return { mode, fileArgs, fileListPath };
+  return { mode, resume, fileArgs, fileListPath };
 }
 
 async function main() {
   const concurrency = 6;
-  const { mode, fileArgs, fileListPath } = parseArgs(process.argv.slice(2));
+  const { mode, resume, fileArgs, fileListPath } = parseArgs(
+    process.argv.slice(2),
+  );
   const filePaths: string[] = [];
   const requestedArgs: string[] = [...fileArgs];
 
@@ -922,22 +1025,7 @@ async function main() {
         continue;
       }
       if (stat.isDirectory()) {
-        // Recursively add markdown files in directory.
-        async function addFilesFromDir(dir: string) {
-          const entries = await fs.readdir(dir, { withFileTypes: true });
-          for (const entry of entries) {
-            const entryPath = path.join(dir, entry.name);
-            if (entry.isDirectory()) {
-              await addFilesFromDir(entryPath);
-            } else if (
-              entry.isFile() &&
-              (entry.name.endsWith('.md') || entry.name.endsWith('.mdx'))
-            ) {
-              filePaths.push(entryPath);
-            }
-          }
-        }
-        await addFilesFromDir(fullPath);
+        await addMarkdownFilesFromDir(fullPath, filePaths);
       } else if (stat.isFile()) {
         filePaths.push(fullPath);
       }
@@ -948,41 +1036,34 @@ async function main() {
     }
   } else {
     filePaths.push(path.join(sourceDir, 'index.mdx'));
-    // Translate all guides/*.md files.
+    // Translate authored docs recursively while keeping generated API reference
+    // pages under docs/src/content/docs/openai English-only.
     async function collectFiles() {
-      // Add all guides/*.md.
-      for (const dir of ['guides', 'guides/voice-agents', 'extensions']) {
-        const guidesDir = path.join(sourceDir, dir);
-        const entries = await fs.readdir(guidesDir, { withFileTypes: true });
-        for (const entry of entries) {
-          if (
-            entry.isFile() &&
-            (entry.name.endsWith('.md') || entry.name.endsWith('.mdx'))
-          ) {
-            filePaths.push(path.join(guidesDir, entry.name));
-          }
-        }
+      for (const dir of ['guides', 'extensions']) {
+        await addMarkdownFilesFromDir(path.join(sourceDir, dir), filePaths);
       }
     }
     await collectFiles();
   }
 
   const uniquePaths = Array.from(new Set(filePaths));
-  const checkTranslationOutdated = mode === 'only-changes';
+
   let idx = 0;
   while (idx < uniquePaths.length) {
     const batch = uniquePaths.slice(idx, idx + concurrency);
     await Promise.all(
-      batch.map((f) =>
-        translateSingleSourceFile(f, { checkTranslationOutdated }),
-      ),
+      batch
+        .filter((f) => !shouldSkipFile(f))
+        .map((f) => translateSingleSourceFile(sourceDir, f, { mode, resume })),
     );
     idx += concurrency;
   }
   console.log('Translation completed.');
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}
